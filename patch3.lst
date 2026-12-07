@@ -1,0 +1,345 @@
+gpasm-1.5.2 #1325 (Jan  7 2025)    patch3.asm   12/02/26  04:39:03          PAGE  1
+
+
+LOC    OBJECT CODE    LINE  SOURCE TEXT
+  VALUE
+
+                      00001 ; TaxiCall G3 SMS self-recovery patch v3 (PIC18F8722, MPLAB C18 firmware)
+                      00002 ; Placed at program memory 0x6300 (after the v1 block 0x6000-0x6185 and
+                      00003 ; the v2 block 0x6200-0x62E3). See v3-report.md for the full rationale.
+                      00004 ;
+                      00005 ; Problem (field report): calls work, but SMS commands sometimes get no
+                      00006 ; response; a power cycle fixes it. In the "system B" SMS path the PIC is
+                      00007 ; purely notification-driven: a received "+CMTI" line is classified in
+                      00008 ; the low-ROM URC cluster (entry points around 0x051A-0x05B8), which
+                      00009 ; increments RAM 0x2BA and arms the indication timer (0x2DD=1, 0x2DE=3,
+                      00010 ; 0x2DF=30, 0x2D7/0x2D8=1055 ticks). The main state handler (0x287E) then
+                      00011 ; calls function_055 (SMS read/process) once 0x2BA is pending, the
+                      00012 ; indication timer has expired, 0x303==0 and 0x2E6==8. If the module
+                      00013 ; drops the AT+CNMI setting, no +CMTI ever arrives, 0x2BA is never set
+                      00014 ; and SMS stays dead until the next power cycle (boot re-applies CNMI).
+                      00015 ; A full SIM SMS storage has the same symptom.
+                      00016 ;
+                      00017 ; Fix: raise exactly the same request a real +CMTI raises, periodically.
+                      00018 ;   hook F (0x010E, Timer0 low-priority ISR): count ticks in RAM
+                      00019 ;          0x2F8/0x2F9 (verified unreferenced in the original firmware).
+                      00020 ;   hook G (0x1EF8, main cyclic preamble, next to the original periodic
+                      00021 ;          CMGF/CNMI re-verification): when >= 7595 ticks (~3.0 min at
+                      00022 ;          23.7 ms/tick) elapsed since the last check AND the firmware's
+                      00023 ;          own idle gates pass (0x303==0 and 0x2E6==8, the same gates the
+                      00024 ;          original CMGF/CNMI re-check uses), arm the SMS-check request:
+                      00025 ;          0x2BA++ plus the same indication values the +CMTI action sets.
+                      00026 ;          Everything downstream (25 s indication delay, idle-gated
+                      00027 ;          function_055 call with WDT off/on, CMGL read -> parse ->
+                      00028 ;          process -> reply, whose send path ends with CMGD delete-all)
+                      00029 ;          is original, untouched code.
+                      00030 ; If a real +CMTI request is already pending with its indication alive,
+                      00031 ; the poll just re-arms the 3-minute timer (that run IS the check). If a
+                      00032 ; pending request lost its indication state (0x2DE==0, a combination the
+                      00033 ; original consumer at 0x287E can never fire on), only the indication
+                      00034 ; registers are re-armed, un-stranding the request.
+                      00035 ; No EEPROM is used: losing the counter/snapshot on RESET is harmless.
+                      00036 
+Warning[215]: Processor superseded by command line.
+                      00037         list    p=18f8722
+                      00038 
+  00000FD8            00039 STATUS  equ     0xFD8
+                      00040 
+                      00041 ; bank-2 RAM (access with movlb 0x02, banked bit = 1)
+  000000D7            00042 T16L    equ     0xD7            ; 0x2D7 16-bit tick counter, low
+  000000D8            00043 T16H    equ     0xD8            ; 0x2D8 16-bit tick counter, high
+  000000BA            00044 REQ     equ     0xBA            ; 0x2BA SMS-check request (set on +CMTI)
+  000000DD            00045 IND1    equ     0xDD            ; 0x2DD Timer2 indication state
+  000000DE            00046 IND2    equ     0xDE            ; 0x2DE Timer2 indication phase
+  000000DF            00047 IND3    equ     0xDF            ; 0x2DF Timer2 indication timer
+  000000E6            00048 DEB     equ     0xE6            ; 0x2E6 RF5/RB4 debounce (8 = stable idle)
+  000000B9            00049 CNTH    equ     0xB9            ; 0x2B9 housekeeping counter, high
+  000000B8            00050 CNTL    equ     0xB8            ; 0x2B8 housekeeping counter, low
+                      00051 
+                      00052 ; v3 private RAM 0x2F8-0x2FF (no references anywhere in the original code)
+gpasm-1.5.2 #1325 (Jan  7 2025)    patch3.asm   12/02/26  04:39:03          PAGE  2
+
+
+LOC    OBJECT CODE    LINE  SOURCE TEXT
+  VALUE
+
+  000000F8            00053 PCNT_L  equ     0xF8            ; 0x2F8 poll tick counter, low
+  000000F9            00054 PCNT_H  equ     0xF9            ; 0x2F9 poll tick counter, high
+  000000FA            00055 PSNP_L  equ     0xFA            ; 0x2FA last-check snapshot, low
+  000000FB            00056 PSNP_H  equ     0xFB            ; 0x2FB last-check snapshot, high
+  000000FC            00057 PMAGIC  equ     0xFC            ; 0x2FC 0xA5 = snapshot valid
+  000000FD            00058 PTMP_H  equ     0xFD            ; 0x2FD scratch: counter/elapsed high
+  000000FE            00059 PTMP_L  equ     0xFE            ; 0x2FE scratch: counter/elapsed low
+                      00060 
+  000000AB            00061 POLL_L  equ     0xAB            ; 7595 ticks = 0x1DAB (~180 s at 23.7 ms)
+  0000001D            00062 POLL_H  equ     0x1D
+  000000A5            00063 MAGIC_V equ     0xA5
+                      00064 
+006300                00065         org     0x6300
+                      00066 
+                      00067 ; ---------------------------------------------------------------------------
+                      00068 ; patch_v3_tick: hook F at 0x010E in the Timer0 low-priority ISR.
+                      00069 ; Replaces "movf 0x2D7,W,B" + "iorwf 0x2D8,W,B" (the zero test of the
+                      00070 ; 16-bit tick counter that the ISR is about to decrement). Counts one
+                      00071 ; tick in 0x2F8/0x2F9, then executes the two replaced instructions as a
+                      00072 ; shoulder so W and the Z/N flags are exactly as in the original code
+                      00073 ; (incf does not touch C/DC; the shoulder's iorwf sets Z/N last).
+                      00074 ; ---------------------------------------------------------------------------
+006300                00075 patch_v3_tick:
+006300 0102           00076         movlb   0x02
+Message[305]: Using default destination of 1 (file).
+006302 2BF8           00077         incf    PCNT_L, 1, 1
+006304 B4D8           00078         btfsc   STATUS, 2, 0            ; wrapped to 0 (Z=1) -> count high
+Message[305]: Using default destination of 1 (file).
+006306 2BF9           00079         incf    PCNT_H, 1, 1
+Message[305]: Using default destination of 1 (file).
+006308 51D7           00080         movf    T16L, 0, 1              ; shoulder
+Message[305]: Using default destination of 1 (file).
+00630A 11D8           00081         iorwf   T16H, 0, 1              ; shoulder (sets Z/N)
+00630C 0012           00082         return
+                      00083 
+                      00084 ; ---------------------------------------------------------------------------
+                      00085 ; patch_v3_poll: hook G at 0x1EF8 in main's cyclic preamble.
+                      00086 ; Replaces "movf 0x2B8,W,B" + "iorwf 0x2B9,W,B" (zero test of the original
+                      00087 ; 2880-iteration CMGF/CNMI re-verification counter). Runs on every main
+                      00088 ; loop pass; the replaced instructions are executed as a shoulder at the
+                      00089 ; end, so the following bnz behaves exactly as in the original code.
+                      00090 ; Entry: BSR=2 (set at 0x1EF6), FSR2 = main frame (never touched here),
+                      00091 ; W free. No function calls are made; only the request/indication RAM
+                      00092 ; and the v3 private RAM are written.
+                      00093 ; ---------------------------------------------------------------------------
+00630E                00094 patch_v3_poll:
+00630E 0102           00095         movlb   0x02
+                      00096         ; --- read the tick counter consistently (high, low, high) ---
+Message[305]: Using default destination of 1 (file).
+006310 51F9           00097         movf    PCNT_H, 0, 1
+006312 6FFD           00098         movwf   PTMP_H, 1
+Message[305]: Using default destination of 1 (file).
+006314 51F8           00099         movf    PCNT_L, 0, 1
+gpasm-1.5.2 #1325 (Jan  7 2025)    patch3.asm   12/02/26  04:39:03          PAGE  3
+
+
+LOC    OBJECT CODE    LINE  SOURCE TEXT
+  VALUE
+
+006316 6FFE           00100         movwf   PTMP_L, 1
+Message[305]: Using default destination of 1 (file).
+006318 51F9           00101         movf    PCNT_H, 0, 1
+Message[305]: Using default destination of 1 (file).
+00631A 5DFD           00102         subwf   PTMP_H, 0, 1            ; 0 iff high unchanged
+00631C E004           00103         bz      pv3_cnt_ok
+Message[305]: Using default destination of 1 (file).
+00631E 51F9           00104         movf    PCNT_H, 0, 1            ; high changed mid-read: redo low
+006320 6FFD           00105         movwf   PTMP_H, 1
+Message[305]: Using default destination of 1 (file).
+006322 51F8           00106         movf    PCNT_L, 0, 1
+006324 6FFE           00107         movwf   PTMP_L, 1
+006326                00108 pv3_cnt_ok:
+                      00109         ; --- first pass after boot: initialise the snapshot, no poll ---
+006326 0EA5           00110         movlw   MAGIC_V
+006328 63FC           00111         cpfseq  PMAGIC, 1
+00632A D001           00112         bra     pv3_init
+00632C D007           00113         bra     pv3_check
+00632E                00114 pv3_init:
+Message[1302]: RAM Bank undefined in this chunk of code. Ensure that bank bits are correct. Assuming bank 0 from now on.
+Message[305]: Using default destination of 1 (file).
+00632E 51FE           00115         movf    PTMP_L, 0, 1
+006330 6FFA           00116         movwf   PSNP_L, 1
+Message[305]: Using default destination of 1 (file).
+006332 51FD           00117         movf    PTMP_H, 0, 1
+006334 6FFB           00118         movwf   PSNP_H, 1
+006336 0EA5           00119         movlw   MAGIC_V
+006338 6FFC           00120         movwf   PMAGIC, 1
+00633A D028           00121         bra     pv3_shoulder
+00633C                00122 pv3_check:
+                      00123         ; --- elapsed = counter - snapshot (16-bit) ---
+Message[1302]: RAM Bank undefined in this chunk of code. Ensure that bank bits are correct. Assuming bank 0 from now on.
+Message[305]: Using default destination of 1 (file).
+00633C 51FA           00124         movf    PSNP_L, 0, 1
+Message[305]: Using default destination of 1 (file).
+00633E 5DFE           00125         subwf   PTMP_L, 0, 1
+006340 6FFE           00126         movwf   PTMP_L, 1               ; PTMP_L = elapsed low
+Message[305]: Using default destination of 1 (file).
+006342 51FB           00127         movf    PSNP_H, 0, 1
+Message[305]: Using default destination of 1 (file).
+006344 59FD           00128         subwfb  PTMP_H, 0, 1
+006346 6FFD           00129         movwf   PTMP_H, 1               ; PTMP_H = elapsed high
+                      00130         ; --- elapsed >= 7595 ticks (~3.0 min)? ---
+006348 0E1D           00131         movlw   POLL_H
+Message[305]: Using default destination of 1 (file).
+00634A 5DFD           00132         subwf   PTMP_H, 0, 1
+00634C E31F           00133         bnc     pv3_shoulder            ; elapsed high < 0x1D: not due
+00634E E103           00134         bnz     pv3_due                 ; elapsed high > 0x1D: due
+006350 0EAB           00135         movlw   POLL_L                  ; equal: compare low byte
+Message[305]: Using default destination of 1 (file).
+006352 5DFE           00136         subwf   PTMP_L, 0, 1
+006354 E31B           00137         bnc     pv3_shoulder            ; elapsed low < 0xAB: not due
+006356                00138 pv3_due:
+gpasm-1.5.2 #1325 (Jan  7 2025)    patch3.asm   12/02/26  04:39:03          PAGE  4
+
+
+LOC    OBJECT CODE    LINE  SOURCE TEXT
+  VALUE
+
+                      00139         ; --- idle gates, identical to the original re-verification ---
+006356 0103           00140         movlb   0x03
+006358 5103           00141         movf    0x03, 0, 1              ; 0x303
+00635A E118           00142         bnz     pv3_shoulder            ; not idle: defer (snapshot kept)
+00635C 0102           00143         movlb   0x02
+00635E 0E08           00144         movlw   0x08
+Message[305]: Using default destination of 1 (file).
+006360 5DE6           00145         subwf   DEB, 0, 1               ; 0x2E6 == 8?
+006362 E114           00146         bnz     pv3_shoulder            ; handset not stable-idle: defer
+                      00147         ; --- is a check already pending? ---
+Message[305]: Using default destination of 1 (file).
+006364 51BA           00148         movf    REQ, 0, 1               ; 0x2BA
+006366 E003           00149         bz      pv3_arm_new
+Message[305]: Using default destination of 1 (file).
+006368 51DE           00150         movf    IND2, 0, 1              ; 0x2DE: indication still armed?
+00636A E10C           00151         bnz     pv3_snap                ; yes: that run is the check
+00636C D001           00152         bra     pv3_arm_regs            ; stranded request: re-arm only
+00636E                00153 pv3_arm_new:
+Message[1302]: RAM Bank undefined in this chunk of code. Ensure that bank bits are correct. Assuming bank 0 from now on.
+Message[305]: Using default destination of 1 (file).
+00636E 2BBA           00154         incf    REQ, 1, 1               ; 0x2BA++ (same as +CMTI action)
+006370                00155 pv3_arm_regs:
+006370 0E01           00156         movlw   0x01
+006372 6FDD           00157         movwf   IND1, 1                 ; 0x2DD = 1
+006374 0E03           00158         movlw   0x03
+006376 6FDE           00159         movwf   IND2, 1                 ; 0x2DE = 3
+006378 0E1E           00160         movlw   0x1E
+00637A 6FDF           00161         movwf   IND3, 1                 ; 0x2DF = 30
+00637C 0E1F           00162         movlw   0x1F
+00637E 6FD7           00163         movwf   T16L, 1                 ; 0x2D7 = 0x1F
+006380 0E04           00164         movlw   0x04
+006382 6FD8           00165         movwf   T16H, 1                 ; 0x2D8 = 0x04 (1055 ticks ~ 25 s)
+006384                00166 pv3_snap:
+                      00167         ; snapshot := current counter (a torn read here only shifts the
+                      00168         ; next interval by a few seconds in the worst case)
+Message[305]: Using default destination of 1 (file).
+006384 51F8           00169         movf    PCNT_L, 0, 1
+006386 6FFA           00170         movwf   PSNP_L, 1
+Message[305]: Using default destination of 1 (file).
+006388 51F9           00171         movf    PCNT_H, 0, 1
+00638A 6FFB           00172         movwf   PSNP_H, 1
+00638C                00173 pv3_shoulder:
+00638C 0102           00174         movlb   0x02
+Message[305]: Using default destination of 1 (file).
+00638E 51B8           00175         movf    CNTL, 0, 1              ; shoulder: original movf 0x2B8,W,B
+Message[305]: Using default destination of 1 (file).
+006390 11B9           00176         iorwf   CNTH, 0, 1              ; shoulder: original iorwf 0x2B9,W,B
+006392 0012           00177         return
+                      00178 
+                      00179         end
+gpasm-1.5.2 #1325 (Jan  7 2025)    patch3.asm   12/02/26  04:39:03          PAGE  5
+
+
+SYMBOL TABLE
+  LABEL                              TYPE        VALUE         VALUE          VALUE
+                                                 (hex)         (dec)          (text)
+
+CNTH                              CONSTANT      000000B9            185
+CNTL                              CONSTANT      000000B8            184
+DEB                               CONSTANT      000000E6            230
+IND1                              CONSTANT      000000DD            221
+IND2                              CONSTANT      000000DE            222
+IND3                              CONSTANT      000000DF            223
+MAGIC_V                           CONSTANT      000000A5            165
+PCNT_H                            CONSTANT      000000F9            249
+PCNT_L                            CONSTANT      000000F8            248
+PMAGIC                            CONSTANT      000000FC            252
+POLL_H                            CONSTANT      0000001D             29
+POLL_L                            CONSTANT      000000AB            171
+PSNP_H                            CONSTANT      000000FB            251
+PSNP_L                            CONSTANT      000000FA            250
+PTMP_H                            CONSTANT      000000FD            253
+PTMP_L                            CONSTANT      000000FE            254
+REQ                               CONSTANT      000000BA            186
+STATUS                            CONSTANT      00000FD8           4056
+T16H                              CONSTANT      000000D8            216
+T16L                              CONSTANT      000000D7            215
+__16_BIT                          CONSTANT      00000001              1
+__18F8722                         CONSTANT      00000001              1
+__ACC_RAM_LOW_END                 CONSTANT      0000005F             95
+__ACC_RAM_LOW_START               CONSTANT      00000000              0
+__ACTIVE_BANK_ADDR                VARIABLE      FFFFFFFF             -1
+__ASSUMED_BANK_ADDR               VARIABLE      FFFFFFFF             -1
+__BANK_0                          CONSTANT      00000000              0
+__BANK_1                          CONSTANT      00000100            256
+__BANK_2                          CONSTANT      00000200            512
+__BANK_3                          CONSTANT      00000300            768
+__BANK_4                          CONSTANT      00000400           1024
+__BANK_5                          CONSTANT      00000500           1280
+__BANK_6                          CONSTANT      00000600           1536
+__BANK_7                          CONSTANT      00000700           1792
+__BANK_8                          CONSTANT      00000800           2048
+__BANK_9                          CONSTANT      00000900           2304
+__BANK_10                         CONSTANT      00000A00           2560
+__BANK_11                         CONSTANT      00000B00           2816
+__BANK_12                         CONSTANT      00000C00           3072
+__BANK_13                         CONSTANT      00000D00           3328
+__BANK_14                         CONSTANT      00000E00           3584
+__BANK_15                         CONSTANT      00000F00           3840
+__BANK_BITS                       CONSTANT      00000F00           3840
+__BANK_FIRST                      CONSTANT      00000000              0
+__BANK_INV                        CONSTANT      FFFFFFFF             -1
+__BANK_LAST                       CONSTANT      00000F00           3840
+__BANK_MASK                       CONSTANT      000000FF            255
+__BANK_SHIFT                      CONSTANT      00000008              8
+__BANK_SIZE                       CONSTANT      00000100            256
+__CODE_END                        CONSTANT      0001FFFF         131071
+__CODE_START                      CONSTANT      00000000              0
+__COMMON_RAM_END                  CONSTANT      0000005F             95
+gpasm-1.5.2 #1325 (Jan  7 2025)    patch3.asm   12/02/26  04:39:03          PAGE  6
+
+
+SYMBOL TABLE
+  LABEL                              TYPE        VALUE         VALUE          VALUE
+                                                 (hex)         (dec)          (text)
+
+__COMMON_RAM_START                CONSTANT      00000000              0
+__CONFIG_END                      CONSTANT      0030000D        3145741
+__CONFIG_START                    CONSTANT      00300000        3145728
+__EEPROM_END                      CONSTANT      00F003FF       15729663
+__EEPROM_START                    CONSTANT      00F00000       15728640
+__EXTENDED                        CONSTANT      00000001              1
+__GPUTILS_SVN_VERSION             CONSTANT      0000052D           1325
+__GPUTILS_VERSION_MAJOR           CONSTANT      00000001              1
+__GPUTILS_VERSION_MICRO           CONSTANT      00000002              2
+__GPUTILS_VERSION_MINOR           CONSTANT      00000005              5
+__IDLOCS_END                      CONSTANT      00200007        2097159
+__IDLOCS_START                    CONSTANT      00200000        2097152
+__NUM_BANKS                       CONSTANT      00000010             16
+__VECTOR_INT_HIGH                 CONSTANT      00000008              8
+__VECTOR_INT_LOW                  CONSTANT      00000018             24
+__VECTOR_RESET                    CONSTANT      00000000              0
+__WHILE_LOOP_COUNT_MAX            CONSTANT      000000FF            255
+patch_v3_poll                     ADDRESS       0000630E          25358
+patch_v3_tick                     ADDRESS       00006300          25344
+pv3_arm_new                       ADDRESS       0000636E          25454
+pv3_arm_regs                      ADDRESS       00006370          25456
+pv3_check                         ADDRESS       0000633C          25404
+pv3_cnt_ok                        ADDRESS       00006326          25382
+pv3_due                           ADDRESS       00006356          25430
+pv3_init                          ADDRESS       0000632E          25390
+pv3_shoulder                      ADDRESS       0000638C          25484
+pv3_snap                          ADDRESS       00006384          25476
+
+
+MEMORY USAGE MAP ('X' = Used,  '-' = Unused)
+
+6300 : XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX
+6340 : XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX
+6380 : XXXXXXXXXXXXXXXX XXXX------------ ---------------- ----------------
+
+All other memory blocks unused.
+
+Program Memory Bytes Used:   148
+Program Memory Bytes Free: 130924
+
+
+Errors   :     0
+Warnings :     1 reported,     0 suppressed
+Messages :    29 reported,     0 suppressed
+
+

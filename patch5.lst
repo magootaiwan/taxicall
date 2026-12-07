@@ -1,0 +1,139 @@
+gpasm-1.5.2 #1325 (Jan  7 2025)    patch5.asm   12/02/26  10:32:54          PAGE  1
+
+
+LOC    OBJECT CODE    LINE  SOURCE TEXT
+  VALUE
+
+                      00001 ; TaxiCall G3 v5 patch (PIC18F8722, MPLAB C18 firmware)
+                      00002 ; Method-2 strengthening of the module-settings re-verification,
+                      00003 ; layered on v1 (SMS reboot) + v2 (auto recovery) + v4 (SMS clear fix).
+                      00004 ; Placed at program memory 0x64A0 (v4 block ends at 0x649B).
+                      00005 ; See v5-report.md for the full design rationale.
+                      00006 ;
+                      00007 ; v5 changes (the in-place byte edits are done by make_patched_hex_v5.py,
+                      00008 ; this file only carries the one new routine):
+                      00009 ;  (1) Re-verification period: reload value 2880 -> 40 at all four
+                      00010 ;      reload sites (in-place literal edits, not here).
+                      00011 ;  (2) Gate relaxation at label_414: the 0x2E6 test changes from
+                      00012 ;      "== 8" to "(value & 7) == 0", i.e. 0x2E6 in {0, 8} (in-place
+                      00013 ;      edit, not here). 0x2E6 is the RF5/RB4 debounce counter, clamped
+                      00014 ;      to 0..8 by the ISR, so both stable ends now open the gate;
+                      00015 ;      only the transient 1..7 stays closed. The 0x303==0 condition
+                      00016 ;      and the SMS consumer's own gate are unchanged.
+                      00017 ;  (3) This routine: after function_043 actually re-applies AT+CNMI
+                      00018 ;      (it is only called when the read-back check found CNMI unset),
+                      00019 ;      raise the very same SMS-check request a real +CMTI raises
+                      00020 ;      (incf 0x2BA), so queued UNREAD messages are drained once by the
+                      00021 ;      existing consumer (with the v4 drain) at the next monitoring
+                      00022 ;      pass. No display/shared timer registers are touched, and the
+                      00023 ;      kick fires only on an actual CNMI loss event - never in
+                      00024 ;      normal operation.
+                      00025 ;
+                      00026 ; BSR/W discipline of patch_v5_kick: the caller at 0x1F22 is reached
+                      00027 ; with BSR = 2 (the gate code issues movlb 0x2 first). function_043
+                      00028 ; is a plain C18 function; its return value in W must survive, and
+                      00029 ; the caller's next instructions (movwf INDF2,A at 0x1F26, then
+                      00030 ; movlb 0x2 at 0x1F28) do not depend on BSR or on the flags, except
+                      00031 ; that W must be function_043's result. incf with F destination
+                      00032 ; leaves W untouched, so the sequence below is safe.
+                      00033 
+Warning[215]: Processor superseded by command line.
+                      00034         list    p=18f8722
+                      00035 
+  00002C1E            00036 F043    equ     0x2C1E
+                      00037 
+0064A0                00038         org     0x64A0
+                      00039 
+                      00040 ; ---------------------------------------------------------------------------
+                      00041 ; patch_v5_kick: hook H6 at 0x01F22 (label_414's "call function_043").
+                      00042 ; Shoulders the CNMI re-apply, then posts one SMS-check request
+                      00043 ; (0x2BA++) exactly like the +CMTI handler at 0x05AE does.
+                      00044 ; ---------------------------------------------------------------------------
+0064A0                00045 patch_v5_kick:
+0064A0 EC0F F016      00046         call    F043, 0                 ; shoulder: AT+CNMI=1,1,0,0,0 (W = result)
+0064A4 0102           00047         movlb   0x02
+Message[305]: Using default destination of 1 (file).
+0064A6 2BBA           00048         incf    0xBA, 1, 1              ; RAM 0x2BA++ (SMS check request)
+0064A8 0012           00049         return
+                      00050 
+                      00051         end
+gpasm-1.5.2 #1325 (Jan  7 2025)    patch5.asm   12/02/26  10:32:54          PAGE  2
+
+
+SYMBOL TABLE
+  LABEL                              TYPE        VALUE         VALUE          VALUE
+                                                 (hex)         (dec)          (text)
+
+F043                              CONSTANT      00002C1E          11294
+__16_BIT                          CONSTANT      00000001              1
+__18F8722                         CONSTANT      00000001              1
+__ACC_RAM_LOW_END                 CONSTANT      0000005F             95
+__ACC_RAM_LOW_START               CONSTANT      00000000              0
+__ACTIVE_BANK_ADDR                VARIABLE      FFFFFFFF             -1
+__ASSUMED_BANK_ADDR               VARIABLE      FFFFFFFF             -1
+__BANK_0                          CONSTANT      00000000              0
+__BANK_1                          CONSTANT      00000100            256
+__BANK_2                          CONSTANT      00000200            512
+__BANK_3                          CONSTANT      00000300            768
+__BANK_4                          CONSTANT      00000400           1024
+__BANK_5                          CONSTANT      00000500           1280
+__BANK_6                          CONSTANT      00000600           1536
+__BANK_7                          CONSTANT      00000700           1792
+__BANK_8                          CONSTANT      00000800           2048
+__BANK_9                          CONSTANT      00000900           2304
+__BANK_10                         CONSTANT      00000A00           2560
+__BANK_11                         CONSTANT      00000B00           2816
+__BANK_12                         CONSTANT      00000C00           3072
+__BANK_13                         CONSTANT      00000D00           3328
+__BANK_14                         CONSTANT      00000E00           3584
+__BANK_15                         CONSTANT      00000F00           3840
+__BANK_BITS                       CONSTANT      00000F00           3840
+__BANK_FIRST                      CONSTANT      00000000              0
+__BANK_INV                        CONSTANT      FFFFFFFF             -1
+__BANK_LAST                       CONSTANT      00000F00           3840
+__BANK_MASK                       CONSTANT      000000FF            255
+__BANK_SHIFT                      CONSTANT      00000008              8
+__BANK_SIZE                       CONSTANT      00000100            256
+__CODE_END                        CONSTANT      0001FFFF         131071
+__CODE_START                      CONSTANT      00000000              0
+__COMMON_RAM_END                  CONSTANT      0000005F             95
+__COMMON_RAM_START                CONSTANT      00000000              0
+__CONFIG_END                      CONSTANT      0030000D        3145741
+__CONFIG_START                    CONSTANT      00300000        3145728
+__EEPROM_END                      CONSTANT      00F003FF       15729663
+__EEPROM_START                    CONSTANT      00F00000       15728640
+__EXTENDED                        CONSTANT      00000001              1
+__GPUTILS_SVN_VERSION             CONSTANT      0000052D           1325
+__GPUTILS_VERSION_MAJOR           CONSTANT      00000001              1
+__GPUTILS_VERSION_MICRO           CONSTANT      00000002              2
+__GPUTILS_VERSION_MINOR           CONSTANT      00000005              5
+__IDLOCS_END                      CONSTANT      00200007        2097159
+__IDLOCS_START                    CONSTANT      00200000        2097152
+__NUM_BANKS                       CONSTANT      00000010             16
+__VECTOR_INT_HIGH                 CONSTANT      00000008              8
+__VECTOR_INT_LOW                  CONSTANT      00000018             24
+__VECTOR_RESET                    CONSTANT      00000000              0
+__WHILE_LOOP_COUNT_MAX            CONSTANT      000000FF            255
+patch_v5_kick                     ADDRESS       000064A0          25760
+
+
+gpasm-1.5.2 #1325 (Jan  7 2025)    patch5.asm   12/02/26  10:32:54          PAGE  3
+
+
+MEMORY USAGE MAP ('X' = Used,  '-' = Unused)
+
+MEMORY USAGE MAP ('X' = Used,  '-' = Unused)
+
+6480 : ---------------- ---------------- XXXXXXXXXX------ ----------------
+
+All other memory blocks unused.
+
+Program Memory Bytes Used:    10
+Program Memory Bytes Free: 131062
+
+
+Errors   :     0
+Warnings :     1 reported,     0 suppressed
+Messages :     1 reported,     0 suppressed
+
+

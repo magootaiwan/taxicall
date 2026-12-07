@@ -1,0 +1,414 @@
+gpasm-1.5.2 #1325 (Jan  7 2025)  patch1v2.asm   11/27/26  02:15:07          PAGE  1
+
+
+LOC    OBJECT CODE    LINE  SOURCE TEXT
+  VALUE
+
+                      00001 ; TaxiCall G3 SMS reboot patch (PIC18F8722, MPLAB C18 firmware)
+                      00002 ; Placed at program memory 0x6000. See patch-design.md section 8.
+                      00003 ; v2 variant (this file): patch_boot_completed additionally calls
+                      00004 ; ee_counter_clear (0x6200, patch2.asm) to reset the auto-recovery
+                      00005 ; abnormal-stop counter on successful boot. Everything else is v1.
+                      00006 ; Calling conventions copied from existing call sites in TaxiCallG3.dis:
+                      00007 ;   function_073 (0x55EA): push n(L,H), RAM(L,H), ROM(L,H,U via Common_RAM 0..2)
+                      00008 ;                          = 7 bytes; after call: save W to Common_RAM+3,
+                      00009 ;                          movlw 7 / subwf FSR1L,F to discard, reload W.
+                      00010 ;   function_076 (0x56A8): push ROM(L,H,U via Common_RAM 0..2), RAM(L,H)
+                      00011 ;                          = 5 bytes; after call: movlw 5 / subwf FSR1L,F.
+                      00012 ;   function_006 (0x0698): push data, addr, 0x00 = 3 bytes;
+                      00013 ;                          after call: 3x movf POSTDEC1,F.
+                      00014 ;   function_007 (0x06C6): push addr, 0x00 = 2 bytes;
+                      00015 ;                          after call: 2x movf POSTDEC1,F (W = result, preserved).
+                      00016 ;   function_056 (0x4E40): no args. Dest number = RAM 0x02AA, body = RAM 0x0200.
+                      00017 ;   function_003 (0x0262): no args.
+                      00018 ; Loop state uses PRODL (counter) and FSR0 (pointer): function_006/007 are
+                      00019 ; leaf routines that touch neither (verified in disassembly).
+                      00020 
+Warning[215]: Processor superseded by command line.
+                      00021         list    p=18f8722
+                      00022 
+  00000262            00023 F003    equ     0x0262
+  00006200            00024 FCLEAR  equ     0x6200          ; v2: ee_counter_clear in patch2 block
+  00000698            00025 F006    equ     0x0698
+  000006C6            00026 F007    equ     0x06C6
+  00004E40            00027 F056    equ     0x4E40
+  000055EA            00028 F073    equ     0x55EA
+  000056A8            00029 F076    equ     0x56A8
+                      00030 
+  00000FE5            00031 POSTDEC1 equ    0xFE5
+  00000FE6            00032 POSTINC1 equ    0xFE6
+  00000FE1            00033 FSR1L   equ     0xFE1
+  00000FE9            00034 FSR0L   equ     0xFE9
+  00000FEA            00035 FSR0H   equ     0xFEA
+  00000FEF            00036 INDF0   equ     0xFEF
+  00000FF3            00037 PRODL   equ     0xFF3
+  00000000            00038 CRAM0   equ     0x000
+  00000001            00039 CRAM1   equ     0x001
+  00000002            00040 CRAM2   equ     0x002
+  00000003            00041 CRAM3   equ     0x003
+                      00042 
+  000000D4            00043 EE_FLAG equ     0xD4            ; reboot flag in data EEPROM
+  000000D5            00044 EE_NUM  equ     0xD5            ; saved sender number in data EEPROM
+  000000A5            00045 MAGIC   equ     0xA5
+                      00046 
+006000                00047         org     0x6000
+                      00048 
+                      00049 ; ---------------------------------------------------------------------------
+                      00050 ; patch_check_reboot: hooks A (0x04366) and B (0x048C2) in function_054/055.
+                      00051 ; Shoulder: movlb 0x03 / clrf 0x30B,B (the replaced instructions).
+                      00052 ; If body at RAM 0x0200 starts with "reboot" followed by 0x00/0x0D/0x0A:
+gpasm-1.5.2 #1325 (Jan  7 2025)  patch1v2.asm   11/27/26  02:15:07          PAGE  2
+
+
+LOC    OBJECT CODE    LINE  SOURCE TEXT
+  VALUE
+
+                      00053 ; send "start reboot", save sender number (0x02AA) to EEPROM, set flag, RESET.
+                      00054 ; Otherwise return with no side effects beyond the shoulder instructions.
+                      00055 ; ---------------------------------------------------------------------------
+006000                00056 patch_check_reboot:
+006000 0103           00057         movlb   0x03
+006002 6B0B           00058         clrf    0x0B, 1                 ; RAM 0x30B = 0 (shoulder)
+                      00059 
+                      00060         ; function_073(n=6, ram=0x0200, rom=str_reboot)
+006004 0E06           00061         movlw   0x06
+006006 6EE6           00062         movwf   POSTINC1, 0
+006008 6AE6           00063         clrf    POSTINC1, 0
+00600A 0E00           00064         movlw   0x00
+00600C 6EE6           00065         movwf   POSTINC1, 0
+00600E 0E02           00066         movlw   0x02
+006010 6EE6           00067         movwf   POSTINC1, 0
+006012 0E5E           00068         movlw   low str_reboot
+006014 6E00           00069         movwf   CRAM0, 0
+006016 0E61           00070         movlw   high str_reboot
+006018 6E01           00071         movwf   CRAM1, 0
+00601A 0E00           00072         movlw   upper str_reboot
+00601C 6E02           00073         movwf   CRAM2, 0
+00601E C000 FFE6      00074         movff   CRAM0, POSTINC1
+006022 C001 FFE6      00075         movff   CRAM1, POSTINC1
+006026 C002 FFE6      00076         movff   CRAM2, POSTINC1
+00602A ECF5 F02A      00077         call    F073, 0
+00602E 6E03           00078         movwf   CRAM3, 0
+006030 0E07           00079         movlw   0x07
+006032 5EE1           00080         subwf   FSR1L, 1, 0
+006034 5003           00081         movf    CRAM3, 0, 0
+006036 0900           00082         iorlw   0x00
+006038 E143           00083         bnz     pcr_return
+                      00084 
+                      00085         ; 7th character at RAM 0x0206 must be a terminator
+00603A 0E06           00086         movlw   0x06
+00603C 6EE9           00087         movwf   FSR0L, 0
+00603E 0E02           00088         movlw   0x02
+006040 6EEA           00089         movwf   FSR0H, 0
+006042 50EF           00090         movf    INDF0, 0, 0
+006044 E005           00091         bz      pcr_match
+006046 080D           00092         sublw   0x0D
+006048 E003           00093         bz      pcr_match
+00604A 50EF           00094         movf    INDF0, 0, 0
+00604C 080A           00095         sublw   0x0A
+00604E E138           00096         bnz     pcr_return
+                      00097 
+006050                00098 pcr_match:
+                      00099         ; function_076(dst=0x0200, src=str_start): body = "start reboot"
+006050 0E66           00100         movlw   low str_start
+006052 6E00           00101         movwf   CRAM0, 0
+006054 0E61           00102         movlw   high str_start
+006056 6E01           00103         movwf   CRAM1, 0
+006058 0E00           00104         movlw   upper str_start
+00605A 6E02           00105         movwf   CRAM2, 0
+gpasm-1.5.2 #1325 (Jan  7 2025)  patch1v2.asm   11/27/26  02:15:07          PAGE  3
+
+
+LOC    OBJECT CODE    LINE  SOURCE TEXT
+  VALUE
+
+00605C C000 FFE6      00106         movff   CRAM0, POSTINC1
+006060 C001 FFE6      00107         movff   CRAM1, POSTINC1
+006064 C002 FFE6      00108         movff   CRAM2, POSTINC1
+006068 0E00           00109         movlw   0x00
+00606A 6EE6           00110         movwf   POSTINC1, 0
+00606C 0E02           00111         movlw   0x02
+00606E 6EE6           00112         movwf   POSTINC1, 0
+006070 EC54 F02B      00113         call    F076, 0
+006074 0E05           00114         movlw   0x05
+006076 5EE1           00115         subwf   FSR1L, 1, 0
+                      00116 
+006078 EC20 F027      00117         call    F056, 0                 ; send SMS to sender (0x02AA)
+                      00118 
+                      00119         ; save sender number RAM 0x02AA.. -> EEPROM 0xD5.. (max 12 bytes incl NUL)
+00607C 0EAA           00120         movlw   0xAA
+00607E 6EE9           00121         movwf   FSR0L, 0
+006080 0E02           00122         movlw   0x02
+006082 6EEA           00123         movwf   FSR0H, 0
+006084 6AF3           00124         clrf    PRODL, 0                ; i = 0
+006086                00125 pcr_save_loop:
+006086 50EF           00126         movf    INDF0, 0, 0
+006088 6EE6           00127         movwf   POSTINC1, 0             ; push data
+00608A 50F3           00128         movf    PRODL, 0, 0
+00608C 0FD5           00129         addlw   EE_NUM
+00608E 6EE6           00130         movwf   POSTINC1, 0             ; push addr
+006090 6AE6           00131         clrf    POSTINC1, 0             ; push 0x00
+006092 EC4C F003      00132         call    F006, 0
+006096 52E5           00133         movf    POSTDEC1, 1, 0
+006098 52E5           00134         movf    POSTDEC1, 1, 0
+00609A 52E5           00135         movf    POSTDEC1, 1, 0
+00609C 50EF           00136         movf    INDF0, 0, 0
+00609E E005           00137         bz      pcr_save_done           ; NUL written -> done
+0060A0 2AF3           00138         incf    PRODL, 1, 0
+0060A2 2AE9           00139         incf    FSR0L, 1, 0
+0060A4 50F3           00140         movf    PRODL, 0, 0
+0060A6 080C           00141         sublw   0x0C
+0060A8 E1EE           00142         bnz     pcr_save_loop
+0060AA                00143 pcr_save_done:
+                      00144         ; set flag last: function_006(data=0xA5, addr=0xD4)
+0060AA 0EA5           00145         movlw   MAGIC
+0060AC 6EE6           00146         movwf   POSTINC1, 0
+0060AE 0ED4           00147         movlw   EE_FLAG
+0060B0 6EE6           00148         movwf   POSTINC1, 0
+0060B2 6AE6           00149         clrf    POSTINC1, 0
+0060B4 EC4C F003      00150         call    F006, 0
+0060B8 52E5           00151         movf    POSTDEC1, 1, 0
+0060BA 52E5           00152         movf    POSTDEC1, 1, 0
+0060BC 52E5           00153         movf    POSTDEC1, 1, 0
+                      00154 
+0060BE 00FF           00155         reset                           ; PIC18 RESET instruction (0x00FF)
+                      00156 
+0060C0                00157 pcr_return:
+0060C0 0103           00158         movlb   0x03                    ; BSR = 3 as the shoulder left it
+gpasm-1.5.2 #1325 (Jan  7 2025)  patch1v2.asm   11/27/26  02:15:07          PAGE  4
+
+
+LOC    OBJECT CODE    LINE  SOURCE TEXT
+  VALUE
+
+0060C2 0012           00159         return
+                      00160 
+                      00161 ; ---------------------------------------------------------------------------
+                      00162 ; patch_boot_completed: hook C (0x01D8C) in main init block.
+                      00163 ; Shoulder: call function_003 first.
+                      00164 ; If EEPROM flag 0xD4 == 0xA5: clear flag, restore number to RAM 0x02AA,
+                      00165 ; and if it starts with a digit, send "reboot completed" via function_056.
+                      00166 ; ---------------------------------------------------------------------------
+0060C4                00167 patch_boot_completed:
+0060C4 EC31 F001      00168         call    F003, 0                 ; shoulder: UART1 receive flush
+0060C8 EC00 F031      00169         call    FCLEAR, 0               ; v2: boot completed -> clear abnormal-stop counter (EEPROM 0xE1
+                            )
+                      00170 
+                      00171         ; if function_007(0xD4) != 0xA5: return
+0060CC 0ED4           00172         movlw   EE_FLAG
+0060CE 6EE6           00173         movwf   POSTINC1, 0
+0060D0 6AE6           00174         clrf    POSTINC1, 0
+0060D2 EC63 F003      00175         call    F007, 0
+0060D6 52E5           00176         movf    POSTDEC1, 1, 0
+0060D8 52E5           00177         movf    POSTDEC1, 1, 0
+0060DA 0AA5           00178         xorlw   MAGIC
+0060DC E13E           00179         bnz     pbc_return
+                      00180 
+                      00181         ; clear flag first: function_006(data=0x00, addr=0xD4)
+0060DE 6AE6           00182         clrf    POSTINC1, 0
+0060E0 0ED4           00183         movlw   EE_FLAG
+0060E2 6EE6           00184         movwf   POSTINC1, 0
+0060E4 6AE6           00185         clrf    POSTINC1, 0
+0060E6 EC4C F003      00186         call    F006, 0
+0060EA 52E5           00187         movf    POSTDEC1, 1, 0
+0060EC 52E5           00188         movf    POSTDEC1, 1, 0
+0060EE 52E5           00189         movf    POSTDEC1, 1, 0
+                      00190 
+                      00191         ; restore number EEPROM 0xD5.. -> RAM 0x02AA.. (max 12 bytes)
+0060F0 0EAA           00192         movlw   0xAA
+0060F2 6EE9           00193         movwf   FSR0L, 0
+0060F4 0E02           00194         movlw   0x02
+0060F6 6EEA           00195         movwf   FSR0H, 0
+0060F8 6AF3           00196         clrf    PRODL, 0                ; i = 0
+0060FA                00197 pbc_rd_loop:
+0060FA 50F3           00198         movf    PRODL, 0, 0
+0060FC 0FD5           00199         addlw   EE_NUM
+0060FE 6EE6           00200         movwf   POSTINC1, 0             ; push addr
+006100 6AE6           00201         clrf    POSTINC1, 0             ; push 0x00
+006102 EC63 F003      00202         call    F007, 0
+006106 52E5           00203         movf    POSTDEC1, 1, 0
+006108 52E5           00204         movf    POSTDEC1, 1, 0
+00610A 6EEF           00205         movwf   INDF0, 0                ; store byte (W preserved over pops)
+00610C 50EF           00206         movf    INDF0, 0, 0
+00610E E005           00207         bz      pbc_restored            ; NUL restored -> done
+006110 2AF3           00208         incf    PRODL, 1, 0
+006112 2AE9           00209         incf    FSR0L, 1, 0
+006114 50F3           00210         movf    PRODL, 0, 0
+gpasm-1.5.2 #1325 (Jan  7 2025)  patch1v2.asm   11/27/26  02:15:07          PAGE  5
+
+
+LOC    OBJECT CODE    LINE  SOURCE TEXT
+  VALUE
+
+006116 080C           00211         sublw   0x0C
+006118 E1F0           00212         bnz     pbc_rd_loop
+00611A                00213 pbc_restored:
+                      00214         ; first byte must be a digit '0'..'9'
+00611A 0EAA           00215         movlw   0xAA
+00611C 6EE9           00216         movwf   FSR0L, 0
+00611E 0E02           00217         movlw   0x02
+006120 6EEA           00218         movwf   FSR0H, 0
+006122 50EF           00219         movf    INDF0, 0, 0
+006124 0839           00220         sublw   0x39                    ; '9': C=0 if W > '9'
+006126 E319           00221         bnc     pbc_return
+006128 50EF           00222         movf    INDF0, 0, 0
+00612A 082F           00223         sublw   0x2F                    ; '0'-1: C=1 if W < '0'
+00612C E216           00224         bc      pbc_return
+                      00225 
+                      00226         ; function_076(dst=0x0200, src=str_completed)
+00612E 0E74           00227         movlw   low str_completed
+006130 6E00           00228         movwf   CRAM0, 0
+006132 0E61           00229         movlw   high str_completed
+006134 6E01           00230         movwf   CRAM1, 0
+006136 0E00           00231         movlw   upper str_completed
+006138 6E02           00232         movwf   CRAM2, 0
+00613A C000 FFE6      00233         movff   CRAM0, POSTINC1
+00613E C001 FFE6      00234         movff   CRAM1, POSTINC1
+006142 C002 FFE6      00235         movff   CRAM2, POSTINC1
+006146 0E00           00236         movlw   0x00
+006148 6EE6           00237         movwf   POSTINC1, 0
+00614A 0E02           00238         movlw   0x02
+00614C 6EE6           00239         movwf   POSTINC1, 0
+00614E EC54 F02B      00240         call    F076, 0
+006152 0E05           00241         movlw   0x05
+006154 5EE1           00242         subwf   FSR1L, 1, 0
+                      00243 
+006156 EC20 F027      00244         call    F056, 0                 ; send "reboot completed"
+                      00245 
+00615A                00246 pbc_return:
+00615A 0102           00247         movlb   0x02                    ; BSR as in the original flow at hook C
+00615C 0012           00248         return
+                      00249 
+                      00250 ; ---------------------------------------------------------------------------
+00615E                00251 str_reboot:
+00615E 6572 6F62 746F 00252         db      "reboot", 0
+       0000           
+006166                00253 str_start:
+006166 7473 7261 2074 00254         db      "start reboot", 0
+       6572 6F62 746F 
+       0000           
+006174                00255 str_completed:
+006174 6572 6F62 746F 00256         db      "reboot completed", 0
+       6320 6D6F 6C70 
+       7465 6465 0000 
+                      00257 
+                      00258         end
+gpasm-1.5.2 #1325 (Jan  7 2025)  patch1v2.asm   11/27/26  02:15:07          PAGE  6
+
+
+SYMBOL TABLE
+  LABEL                              TYPE        VALUE         VALUE          VALUE
+                                                 (hex)         (dec)          (text)
+
+CRAM0                             CONSTANT      00000000              0
+CRAM1                             CONSTANT      00000001              1
+CRAM2                             CONSTANT      00000002              2
+CRAM3                             CONSTANT      00000003              3
+EE_FLAG                           CONSTANT      000000D4            212
+EE_NUM                            CONSTANT      000000D5            213
+F003                              CONSTANT      00000262            610
+F006                              CONSTANT      00000698           1688
+F007                              CONSTANT      000006C6           1734
+F056                              CONSTANT      00004E40          20032
+F073                              CONSTANT      000055EA          21994
+F076                              CONSTANT      000056A8          22184
+FCLEAR                            CONSTANT      00006200          25088
+FSR0H                             CONSTANT      00000FEA           4074
+FSR0L                             CONSTANT      00000FE9           4073
+FSR1L                             CONSTANT      00000FE1           4065
+INDF0                             CONSTANT      00000FEF           4079
+MAGIC                             CONSTANT      000000A5            165
+POSTDEC1                          CONSTANT      00000FE5           4069
+POSTINC1                          CONSTANT      00000FE6           4070
+PRODL                             CONSTANT      00000FF3           4083
+__16_BIT                          CONSTANT      00000001              1
+__18F8722                         CONSTANT      00000001              1
+__ACC_RAM_LOW_END                 CONSTANT      0000005F             95
+__ACC_RAM_LOW_START               CONSTANT      00000000              0
+__ACTIVE_BANK_ADDR                VARIABLE      FFFFFFFF             -1
+__ASSUMED_BANK_ADDR               VARIABLE      FFFFFFFF             -1
+__BANK_0                          CONSTANT      00000000              0
+__BANK_1                          CONSTANT      00000100            256
+__BANK_2                          CONSTANT      00000200            512
+__BANK_3                          CONSTANT      00000300            768
+__BANK_4                          CONSTANT      00000400           1024
+__BANK_5                          CONSTANT      00000500           1280
+__BANK_6                          CONSTANT      00000600           1536
+__BANK_7                          CONSTANT      00000700           1792
+__BANK_8                          CONSTANT      00000800           2048
+__BANK_9                          CONSTANT      00000900           2304
+__BANK_10                         CONSTANT      00000A00           2560
+__BANK_11                         CONSTANT      00000B00           2816
+__BANK_12                         CONSTANT      00000C00           3072
+__BANK_13                         CONSTANT      00000D00           3328
+__BANK_14                         CONSTANT      00000E00           3584
+__BANK_15                         CONSTANT      00000F00           3840
+__BANK_BITS                       CONSTANT      00000F00           3840
+__BANK_FIRST                      CONSTANT      00000000              0
+__BANK_INV                        CONSTANT      FFFFFFFF             -1
+__BANK_LAST                       CONSTANT      00000F00           3840
+__BANK_MASK                       CONSTANT      000000FF            255
+__BANK_SHIFT                      CONSTANT      00000008              8
+__BANK_SIZE                       CONSTANT      00000100            256
+__CODE_END                        CONSTANT      0001FFFF         131071
+__CODE_START                      CONSTANT      00000000              0
+gpasm-1.5.2 #1325 (Jan  7 2025)  patch1v2.asm   11/27/26  02:15:07          PAGE  7
+
+
+SYMBOL TABLE
+  LABEL                              TYPE        VALUE         VALUE          VALUE
+                                                 (hex)         (dec)          (text)
+
+__COMMON_RAM_END                  CONSTANT      0000005F             95
+__COMMON_RAM_START                CONSTANT      00000000              0
+__CONFIG_END                      CONSTANT      0030000D        3145741
+__CONFIG_START                    CONSTANT      00300000        3145728
+__EEPROM_END                      CONSTANT      00F003FF       15729663
+__EEPROM_START                    CONSTANT      00F00000       15728640
+__EXTENDED                        CONSTANT      00000001              1
+__GPUTILS_SVN_VERSION             CONSTANT      0000052D           1325
+__GPUTILS_VERSION_MAJOR           CONSTANT      00000001              1
+__GPUTILS_VERSION_MICRO           CONSTANT      00000002              2
+__GPUTILS_VERSION_MINOR           CONSTANT      00000005              5
+__IDLOCS_END                      CONSTANT      00200007        2097159
+__IDLOCS_START                    CONSTANT      00200000        2097152
+__NUM_BANKS                       CONSTANT      00000010             16
+__VECTOR_INT_HIGH                 CONSTANT      00000008              8
+__VECTOR_INT_LOW                  CONSTANT      00000018             24
+__VECTOR_RESET                    CONSTANT      00000000              0
+__WHILE_LOOP_COUNT_MAX            CONSTANT      000000FF            255
+patch_boot_completed              ADDRESS       000060C4          24772
+patch_check_reboot                ADDRESS       00006000          24576
+pbc_rd_loop                       ADDRESS       000060FA          24826
+pbc_restored                      ADDRESS       0000611A          24858
+pbc_return                        ADDRESS       0000615A          24922
+pcr_match                         ADDRESS       00006050          24656
+pcr_return                        ADDRESS       000060C0          24768
+pcr_save_done                     ADDRESS       000060AA          24746
+pcr_save_loop                     ADDRESS       00006086          24710
+str_completed                     ADDRESS       00006174          24948
+str_reboot                        ADDRESS       0000615E          24926
+str_start                         ADDRESS       00006166          24934
+
+
+MEMORY USAGE MAP ('X' = Used,  '-' = Unused)
+
+6000 : XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX
+6040 : XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX
+6080 : XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX
+60C0 : XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX
+6100 : XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX
+6140 : XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX
+6180 : XXXXXX---------- ---------------- ---------------- ----------------
+
+All other memory blocks unused.
+
+Program Memory Bytes Used:   390
+Program Memory Bytes Free: 130682
+
+
+Errors   :     0
+Warnings :     1 reported,     0 suppressed
+Messages :     0 reported,     0 suppressed
+
+

@@ -1,0 +1,561 @@
+gpasm-1.5.2 #1325 (Jan  7 2025)    patch4.asm   12/02/26  09:17:51          PAGE  1
+
+
+LOC    OBJECT CODE    LINE  SOURCE TEXT
+  VALUE
+
+                      00001 ; TaxiCall G3 v4 patch (PIC18F8722, MPLAB C18 firmware)
+                      00002 ; SMS clear fix, layered on v1 (SMS reboot) + v2 (auto recovery).
+                      00003 ; Placed at program memory 0x6300 (v2 blocks end at 0x62E3).
+                      00004 ; See v4-report.md for the full design rationale.
+                      00005 ;
+                      00006 ; Problem: function_056 ends every successful reply with AT+CMGD=1,4
+                      00007 ; (delete ALL). If other UNREAD messages are queued behind the one being
+                      00008 ; processed, they are deleted unprocessed (real incident: a queued
+                      00009 ; "reboot" was wiped by the CMGD trailing a queued "rdmem" reply).
+                      00010 ;
+                      00011 ; Fix, three parts:
+                      00012 ;  (1) Capture the +CMGL index of the message function_045 reads
+                      00013 ;      (the original code streams the header and discards the index).
+                      00014 ;  (2) Replace the CMGD=1,4 inside function_056 with CMGD=<index>,
+                      00015 ;      deleting only the message that was just processed/replied to.
+                      00016 ;      Fallback to the original delete-all when no valid index exists.
+                      00017 ;  (3) Wrap the consumer's function_055 call: after an activation that
+                      00018 ;      actually reached the parser, delete the processed message by
+                      00019 ;      index if no reply was sent (reply-less paths), and re-run
+                      00020 ;      function_055 (max 4 activations per consumer fire) so a queued
+                      00021 ;      backlog drains in one fire - with exactly one state-0 drop
+                      00022 ;      afterwards, as in the original single activation.
+                      00023 ;
+                      00024 ; Patch RAM: 0x2F8-0x2FF (bank 2). Verified unreferenced by the original
+                      00025 ; firmware (full operand scan done for v3; re-checked against
+                      00026 ; TaxiCallG3-v2.dis). No EEPROM use.
+                      00027 ;
+                      00028 ; BSR discipline: every routine saves BSR to PBSR via movff (BSR
+                      00029 ; independent) on entry and restores it before returning, except
+                      00030 ; patch_055_wrap whose caller (consumer at 0x28B2) re-issues movlb 0x2
+                      00031 ; immediately after the call, exactly as it does for function_055.
+                      00032 ; The inner routines never nest inside each other (055_wrap does not
+                      00033 ; save BSR), so a single PBSR byte is sufficient.
+                      00034 
+Warning[215]: Processor superseded by command line.
+                      00035         list    p=18f8722
+                      00036 
+  00000222            00037 F002    equ     0x0222
+  00000292            00038 F004    equ     0x0292
+  00002990            00039 F039    equ     0x2990
+  00002E12            00040 F046    equ     0x2E12
+  0000478A            00041 F055    equ     0x478A
+  00005264            00042 F060    equ     0x5264
+  000052A4            00043 F061    equ     0x52A4
+  000056A8            00044 F076    equ     0x56A8
+                      00045 
+  00000FE5            00046 POSTDEC1 equ    0xFE5
+  00000FE6            00047 POSTINC1 equ    0xFE6
+  00000FE1            00048 FSR1L   equ     0xFE1
+  00000FE9            00049 FSR0L   equ     0xFE9
+  00000FEA            00050 FSR0H   equ     0xFEA
+  00000FEF            00051 INDF0   equ     0xFEF
+  00000FF3            00052 PRODL   equ     0xFF3
+gpasm-1.5.2 #1325 (Jan  7 2025)    patch4.asm   12/02/26  09:17:51          PAGE  2
+
+
+LOC    OBJECT CODE    LINE  SOURCE TEXT
+  VALUE
+
+  00000000            00053 CRAM0   equ     0x000
+  00000001            00054 CRAM1   equ     0x001
+  00000002            00055 CRAM2   equ     0x002
+                      00056 
+                      00057 ; patch RAM (bank 2 offsets, used with BSR=2 and banked addressing ",1")
+  000000F8            00058 PIDX0   equ     0xF8            ; 0x2F8 index digit 1 (ASCII)
+  000000F9            00059 PIDX1   equ     0xF9            ; 0x2F9 index digit 2 (ASCII)
+  000000FA            00060 PIDX2   equ     0xFA            ; 0x2FA always 0 (NUL terminator slot)
+  000000FB            00061 PIDXLEN equ     0xFB            ; 0x2FB 0=none, 1/2=digits, 0xFF=overflow(>=3 digits)
+  000000FC            00062 PMIRROR equ     0xFC            ; 0x2FC quote counter mirror of function_045 header scan
+  000000FD            00063 PFLAGS  equ     0xFD            ; 0x2FD bit0=parser reached (sys B), bit1=reply sent (cmgd ran)
+  000000FE            00064 PBSR    equ     0xFE            ; 0x2FE saved BSR (movff full address 0x02FE)
+  000000FF            00065 PDCNT   equ     0xFF            ; 0x2FF drain counter
+                      00066 
+006300                00067         org     0x6300
+                      00068 
+                      00069 ; ---------------------------------------------------------------------------
+                      00070 ; patch_045_pre: hook H1 at 0x02C7E (function_045, the "call function_060"
+                      00071 ; that sends AT+CMGL="REC UNREAD"). Resets all per-read capture state,
+                      00072 ; then shoulders the original call with the caller's BSR/args untouched.
+                      00073 ; Called from both system A (function_054) and system B (function_055);
+                      00074 ; the state is only consumed by system B paths and patch_cmgd.
+                      00075 ; ---------------------------------------------------------------------------
+006300                00076 patch_045_pre:
+006300 CFE0 F2FE      00077         movff   0xFE0, 0x02FE           ; save BSR (movff is BSR independent)
+006304 0102           00078         movlb   0x02
+006306 6BF8           00079         clrf    PIDX0, 1
+006308 6BF9           00080         clrf    PIDX1, 1
+00630A 6BFA           00081         clrf    PIDX2, 1
+00630C 6BFB           00082         clrf    PIDXLEN, 1
+00630E 6BFC           00083         clrf    PMIRROR, 1
+006310 6BFD           00084         clrf    PFLAGS, 1
+006312 C2FE FFE0      00085         movff   0x02FE, 0xFE0           ; restore BSR for the shoulder call
+006316 EC32 F029      00086         call    F060, 0                 ; shoulder: send CMGL (args pushed by caller)
+00631A 0012           00087         return
+                      00088 
+                      00089 ; ---------------------------------------------------------------------------
+                      00090 ; patch_idx_char: hook H2 at 0x02D5C (the "call function_002" inside
+                      00091 ; function_045's header remainder scan, label_586). Shoulders the char
+                      00092 ; fetch, then mirrors the quote counting: digits seen while the quote
+                      00093 ; count is still 0 are the +CMGL index (the header is
+                      00094 ;   +CMGL: <idx>,"REC UNREAD","<sender>",,...)
+                      00095 ; and are accumulated as an ASCII string into PIDX0.. (max 2 digits;
+                      00096 ; a 3rd digit invalidates the capture -> callers fall back safely).
+                      00097 ; Returns W = the fetched char, BSR and caller state preserved.
+                      00098 ; Uses PRODL/FSR0 as scratch: in that loop the original code always
+                      00099 ; re-sets FSR0 before use and only writes PRODL before reading it.
+                      00100 ; ---------------------------------------------------------------------------
+00631C                00101 patch_idx_char:
+00631C CFE0 F2FE      00102         movff   0xFE0, 0x02FE           ; save entry BSR before the shoulder call
+006320 EC11 F001      00103         call    F002, 0                 ; shoulder: W = char
+006324 0102           00104         movlb   0x02
+006326 6EF3           00105         movwf   PRODL, 0                ; stash char (ACCESS bank)
+gpasm-1.5.2 #1325 (Jan  7 2025)    patch4.asm   12/02/26  09:17:51          PAGE  3
+
+
+LOC    OBJECT CODE    LINE  SOURCE TEXT
+  VALUE
+
+006328 0E22           00106         movlw   0x22                    ; '"'
+00632A 5CF3           00107         subwf   PRODL, 0, 0
+00632C E01A           00108         bz      pic_quote
+Message[305]: Using default destination of 1 (file).
+00632E 51FC           00109         movf    PMIRROR, 0, 1
+006330 E119           00110         bnz     pic_out                 ; past first quote: not the index
+Message[305]: Using default destination of 1 (file).
+006332 51FB           00111         movf    PIDXLEN, 0, 1
+006334 08FF           00112         sublw   0xFF
+006336 E016           00113         bz      pic_out                 ; capture already invalidated
+006338 50F3           00114         movf    PRODL, 0, 0
+00633A 0839           00115         sublw   0x39                    ; '9'
+00633C E313           00116         bnc     pic_out                 ; char > '9'
+00633E 50F3           00117         movf    PRODL, 0, 0
+006340 082F           00118         sublw   0x2F                    ; '0'-1
+006342 E210           00119         bc      pic_out                 ; char < '0'
+Message[305]: Using default destination of 1 (file).
+006344 51FB           00120         movf    PIDXLEN, 0, 1
+006346 0802           00121         sublw   0x02
+006348 E009           00122         bz      pic_many                ; 3rd digit: index >= 100, give up
+Message[305]: Using default destination of 1 (file).
+00634A 51FB           00123         movf    PIDXLEN, 0, 1           ; FSR0 = 0x2F8 + len
+00634C 0FF8           00124         addlw   0xF8
+00634E 6EE9           00125         movwf   FSR0L, 0
+006350 0E02           00126         movlw   0x02
+006352 6EEA           00127         movwf   FSR0H, 0
+006354 50F3           00128         movf    PRODL, 0, 0
+006356 6EEF           00129         movwf   INDF0, 0
+Message[305]: Using default destination of 1 (file).
+006358 2BFB           00130         incf    PIDXLEN, 1, 1
+00635A D004           00131         bra     pic_out
+00635C                00132 pic_many:
+00635C 0EFF           00133         movlw   0xFF
+Message[1302]: RAM Bank undefined in this chunk of code. Ensure that bank bits are correct. Assuming bank 0 from now on.
+00635E 6FFB           00134         movwf   PIDXLEN, 1
+006360 D001           00135         bra     pic_out
+006362                00136 pic_quote:
+Message[1302]: RAM Bank undefined in this chunk of code. Ensure that bank bits are correct. Assuming bank 0 from now on.
+Message[305]: Using default destination of 1 (file).
+006362 2BFC           00137         incf    PMIRROR, 1, 1
+006364                00138 pic_out:
+006364 50F3           00139         movf    PRODL, 0, 0             ; W = char (as function_002 left it)
+006366 C2FE FFE0      00140         movff   0x02FE, 0xFE0           ; restore BSR
+00636A 0012           00141         return
+                      00142 
+                      00143 ; ---------------------------------------------------------------------------
+                      00144 ; patch_046_wrap: hook H3 at 0x048A0 (system B's "call function_046").
+                      00145 ; Shoulders the body read; on success (W == 0) the parser is about to
+                      00146 ; run, so set PFLAGS bit0 ("a message was actually processed").
+                      00147 ; W and BSR are preserved for the caller.
+                      00148 ; ---------------------------------------------------------------------------
+00636C                00149 patch_046_wrap:
+00636C CFE0 F2FE      00150         movff   0xFE0, 0x02FE
+gpasm-1.5.2 #1325 (Jan  7 2025)    patch4.asm   12/02/26  09:17:51          PAGE  4
+
+
+LOC    OBJECT CODE    LINE  SOURCE TEXT
+  VALUE
+
+006370 EC09 F017      00151         call    F046, 0                 ; shoulder: W = result
+006374 6EF3           00152         movwf   PRODL, 0                ; stash result
+006376 0900           00153         iorlw   0x00
+006378 E102           00154         bnz     p46_out
+00637A 0102           00155         movlb   0x02
+00637C 81FD           00156         bsf     PFLAGS, 0, 1            ; parser reached
+00637E                00157 p46_out:
+00637E 50F3           00158         movf    PRODL, 0, 0             ; W = result restored
+006380 C2FE FFE0      00159         movff   0x02FE, 0xFE0
+006384 0012           00160         return
+                      00161 
+                      00162 ; ---------------------------------------------------------------------------
+                      00163 ; pcm_check: validate the captured index.
+                      00164 ; Entry: BSR = 2. Returns with Z = 1 if valid (PIDXLEN is 1 or 2, the
+                      00165 ; digit bytes are ASCII digits, and the byte after them is NUL).
+                      00166 ; Uses W and FSR0. Callers test with bnz right after the call.
+                      00167 ; ---------------------------------------------------------------------------
+006386                00168 pcm_check:
+Message[1302]: RAM Bank undefined in this chunk of code. Ensure that bank bits are correct. Assuming bank 0 from now on.
+Message[305]: Using default destination of 1 (file).
+006386 51FB           00169         movf    PIDXLEN, 0, 1
+006388 0801           00170         sublw   0x01
+00638A E004           00171         bz      pck_len_ok
+Message[305]: Using default destination of 1 (file).
+00638C 51FB           00172         movf    PIDXLEN, 0, 1
+00638E 0802           00173         sublw   0x02
+006390 E001           00174         bz      pck_len_ok
+006392 D016           00175         bra     pck_ng
+006394                00176 pck_len_ok:
+Message[1302]: RAM Bank undefined in this chunk of code. Ensure that bank bits are correct. Assuming bank 0 from now on.
+Message[305]: Using default destination of 1 (file).
+006394 51F8           00177         movf    PIDX0, 0, 1
+006396 0839           00178         sublw   0x39
+006398 E313           00179         bnc     pck_ng
+Message[305]: Using default destination of 1 (file).
+00639A 51F8           00180         movf    PIDX0, 0, 1
+00639C 082F           00181         sublw   0x2F
+00639E E210           00182         bc      pck_ng
+Message[305]: Using default destination of 1 (file).
+0063A0 51FB           00183         movf    PIDXLEN, 0, 1
+0063A2 0802           00184         sublw   0x02
+0063A4 E106           00185         bnz     pck_nul
+Message[305]: Using default destination of 1 (file).
+0063A6 51F9           00186         movf    PIDX1, 0, 1
+0063A8 0839           00187         sublw   0x39
+0063AA E30A           00188         bnc     pck_ng
+Message[305]: Using default destination of 1 (file).
+0063AC 51F9           00189         movf    PIDX1, 0, 1
+0063AE 082F           00190         sublw   0x2F
+0063B0 E207           00191         bc      pck_ng
+0063B2                00192 pck_nul:
+Message[305]: Using default destination of 1 (file).
+0063B2 51FB           00193         movf    PIDXLEN, 0, 1           ; FSR0 = 0x2F8 + len -> terminator
+gpasm-1.5.2 #1325 (Jan  7 2025)    patch4.asm   12/02/26  09:17:51          PAGE  5
+
+
+LOC    OBJECT CODE    LINE  SOURCE TEXT
+  VALUE
+
+0063B4 0FF8           00194         addlw   0xF8
+0063B6 6EE9           00195         movwf   FSR0L, 0
+0063B8 0E02           00196         movlw   0x02
+0063BA 6EEA           00197         movwf   FSR0H, 0
+0063BC 50EF           00198         movf    INDF0, 0, 0             ; Z = 1 iff terminator is NUL
+0063BE 0012           00199         return
+0063C0                00200 pck_ng:
+0063C0 0901           00201         iorlw   0x01                    ; force Z = 0
+0063C2 0012           00202         return
+                      00203 
+                      00204 ; ---------------------------------------------------------------------------
+                      00205 ; pcm_delete: send AT+CMGD=<captured index> and drain the response the
+                      00206 ; same way function_039 does (read to CR with 0x2DB=0xFF timeout, then
+                      00207 ; function_004 for the OK line). Entry: BSR = 2, index already valid.
+                      00208 ; The command is built in RAM 0x0323 (the shared line buffer, exactly
+                      00209 ; like function_039 uses it). Returns W = function_004 result.
+                      00210 ; ---------------------------------------------------------------------------
+0063C4                00211 pcm_delete:
+                      00212         ; function_076(dst=0x0323, src=str_cmgd_eq): body = "AT+CMGD="
+0063C4 0E92           00213         movlw   low str_cmgd_eq
+0063C6 6E00           00214         movwf   CRAM0, 0
+0063C8 0E64           00215         movlw   high str_cmgd_eq
+0063CA 6E01           00216         movwf   CRAM1, 0
+0063CC 0E00           00217         movlw   upper str_cmgd_eq
+0063CE 6E02           00218         movwf   CRAM2, 0
+0063D0 C000 FFE6      00219         movff   CRAM0, POSTINC1
+0063D4 C001 FFE6      00220         movff   CRAM1, POSTINC1
+0063D8 C002 FFE6      00221         movff   CRAM2, POSTINC1
+0063DC 0E23           00222         movlw   0x23
+0063DE 6EE6           00223         movwf   POSTINC1, 0
+0063E0 0E03           00224         movlw   0x03
+0063E2 6EE6           00225         movwf   POSTINC1, 0
+0063E4 EC54 F02B      00226         call    F076, 0
+0063E8 0E05           00227         movlw   0x05
+0063EA 5EE1           00228         subwf   FSR1L, 1, 0
+                      00229         ; append the captured digits at 0x032B..
+0063EC 0E2B           00230         movlw   0x2B
+0063EE 6EE9           00231         movwf   FSR0L, 0
+0063F0 0E03           00232         movlw   0x03
+0063F2 6EEA           00233         movwf   FSR0H, 0
+Message[1302]: RAM Bank undefined in this chunk of code. Ensure that bank bits are correct. Assuming bank 0 from now on.
+Message[305]: Using default destination of 1 (file).
+0063F4 51F8           00234         movf    PIDX0, 0, 1
+0063F6 6EEF           00235         movwf   INDF0, 0
+Message[305]: Using default destination of 1 (file).
+0063F8 51FB           00236         movf    PIDXLEN, 0, 1
+0063FA 0802           00237         sublw   0x02
+0063FC E103           00238         bnz     pdel_cr
+0063FE 2AE9           00239         incf    FSR0L, 1, 0
+Message[305]: Using default destination of 1 (file).
+006400 51F9           00240         movf    PIDX1, 0, 1
+006402 6EEF           00241         movwf   INDF0, 0
+006404                00242 pdel_cr:
+gpasm-1.5.2 #1325 (Jan  7 2025)    patch4.asm   12/02/26  09:17:51          PAGE  6
+
+
+LOC    OBJECT CODE    LINE  SOURCE TEXT
+  VALUE
+
+006404 2AE9           00243         incf    FSR0L, 1, 0
+006406 0E0D           00244         movlw   0x0D
+006408 6EEF           00245         movwf   INDF0, 0
+00640A 2AE9           00246         incf    FSR0L, 1, 0
+00640C 6AEF           00247         clrf    INDF0, 0
+                      00248         ; function_061(0x0323): send the command line
+00640E 0E23           00249         movlw   0x23
+006410 6EE6           00250         movwf   POSTINC1, 0
+006412 0E03           00251         movlw   0x03
+006414 6EE6           00252         movwf   POSTINC1, 0
+006416 EC52 F029      00253         call    F061, 0
+00641A 52E5           00254         movf    POSTDEC1, 1, 0
+00641C 52E5           00255         movf    POSTDEC1, 1, 0
+                      00256         ; drain one line (to CR), timeout 0x2DB = 0xFF, as function_039
+00641E 0102           00257         movlb   0x02
+006420 69DB           00258         setf    0xDB, 1                 ; RAM 0x2DB = 0xFF
+006422                00259 pdel_rd:
+006422 0102           00260         movlb   0x02
+Message[305]: Using default destination of 1 (file).
+006424 51DB           00261         movf    0xDB, 0, 1
+006426 E004           00262         bz      pdel_ok
+006428 EC11 F001      00263         call    F002, 0
+00642C 080D           00264         sublw   0x0D
+00642E E1F9           00265         bnz     pdel_rd
+006430                00266 pdel_ok:
+006430 EC49 F001      00267         call    F004, 0                 ; OK wait; W = result
+006434 0012           00268         return
+                      00269 
+                      00270 ; ---------------------------------------------------------------------------
+                      00271 ; patch_cmgd: hook H4 at 0x04FCE (the "call function_039" at the end of
+                      00272 ; function_056's CMGS-success path). Marks "a reply was sent", then:
+                      00273 ;   valid index   -> delete only that message (pcm_delete)
+                      00274 ;   invalid index -> tail-jump to function_039 (original delete-all),
+                      00275 ;                    which covers contexts with no captured message
+                      00276 ;                    (e.g. the boot-time "reboot completed" send).
+                      00277 ; ---------------------------------------------------------------------------
+006436                00278 patch_cmgd:
+006436 CFE0 F2FE      00279         movff   0xFE0, 0x02FE
+00643A 0102           00280         movlb   0x02
+00643C 83FD           00281         bsf     PFLAGS, 1, 1            ; a reply went out via function_056
+00643E ECC3 F031      00282         call    pcm_check
+006442 E105           00283         bnz     pcm_all
+006444 ECE2 F031      00284         call    pcm_delete
+006448 C2FE FFE0      00285         movff   0x02FE, 0xFE0
+00644C 0012           00286         return
+00644E                00287 pcm_all:
+00644E C2FE FFE0      00288         movff   0x02FE, 0xFE0
+006452 EFC8 F014      00289         goto    F039                    ; original delete-all, returns to caller
+                      00290 
+                      00291 ; ---------------------------------------------------------------------------
+                      00292 ; patch_cmgd_strict: for patch_055_wrap. Deletes the captured message
+                      00293 ; only if the index is valid; otherwise does nothing (never delete-all:
+                      00294 ; an unprocessed queued message must never be wiped from here).
+gpasm-1.5.2 #1325 (Jan  7 2025)    patch4.asm   12/02/26  09:17:51          PAGE  7
+
+
+LOC    OBJECT CODE    LINE  SOURCE TEXT
+  VALUE
+
+                      00295 ; Does not touch the reply flag.
+                      00296 ; ---------------------------------------------------------------------------
+006456                00297 patch_cmgd_strict:
+006456 CFE0 F2FE      00298         movff   0xFE0, 0x02FE
+00645A 0102           00299         movlb   0x02
+00645C ECC3 F031      00300         call    pcm_check
+006460 E102           00301         bnz     pcs_out
+006462 ECE2 F031      00302         call    pcm_delete
+006466                00303 pcs_out:
+006466 C2FE FFE0      00304         movff   0x02FE, 0xFE0
+00646A 0012           00305         return
+                      00306 
+                      00307 ; ---------------------------------------------------------------------------
+                      00308 ; patch_055_wrap: hook H5 at 0x028B2 (the consumer's "call function_055").
+                      00309 ; Runs function_055; while the activation actually processed a message
+                      00310 ; (PFLAGS bit0, set by patch_046_wrap), first make sure that message is
+                      00311 ; deleted - by index via patch_cmgd_strict - when no reply was sent
+                      00312 ; (PFLAGS bit1 clear; replies already deleted it inside function_056),
+                      00313 ; then run function_055 again for the next queued message.
+                      00314 ; At most 4 activations per consumer fire; leftover messages stay
+                      00315 ; UNREAD and are picked up by the next +CMTI, in order.
+                      00316 ; The consumer's post-call sequence (and the single state-0 drop in
+                      00317 ; label_541) runs once, after this wrapper returns - unchanged.
+                      00318 ; ---------------------------------------------------------------------------
+00646C                00319 patch_055_wrap:
+00646C 0102           00320         movlb   0x02
+00646E 6BFF           00321         clrf    PDCNT, 1
+006470                00322 pwrap_loop:
+006470 ECC5 F023      00323         call    F055, 0
+006474 0102           00324         movlb   0x02                    ; function_055 exit BSR is not fixed
+006476 A1FD           00325         btfss   PFLAGS, 0, 1
+006478 D00A           00326         bra     pwrap_done              ; nothing processed: queue empty/done
+00647A B3FD           00327         btfsc   PFLAGS, 1, 1
+00647C D002           00328         bra     pwrap_cnt               ; reply sent: already deleted by index
+00647E EC2B F032      00329         call    patch_cmgd_strict       ; reply-less: delete processed msg
+006482                00330 pwrap_cnt:
+006482 0102           00331         movlb   0x02
+Message[305]: Using default destination of 1 (file).
+006484 2BFF           00332         incf    PDCNT, 1, 1
+Message[305]: Using default destination of 1 (file).
+006486 51FF           00333         movf    PDCNT, 0, 1
+006488 0803           00334         sublw   0x03
+00648A E301           00335         bnc     pwrap_done              ; 4 activations done: stop
+00648C D7F1           00336         bra     pwrap_loop
+00648E                00337 pwrap_done:
+00648E 0102           00338         movlb   0x02                    ; consumer re-issues movlb 0x2 anyway
+006490 0012           00339         return
+                      00340 
+                      00341 ; ---------------------------------------------------------------------------
+006492                00342 str_cmgd_eq:
+006492 5441 432B 474D 00343         db      "AT+CMGD=", 0
+       3D44 0000      
+                      00344 
+gpasm-1.5.2 #1325 (Jan  7 2025)    patch4.asm   12/02/26  09:17:51          PAGE  8
+
+
+LOC    OBJECT CODE    LINE  SOURCE TEXT
+  VALUE
+
+                      00345         end
+gpasm-1.5.2 #1325 (Jan  7 2025)    patch4.asm   12/02/26  09:17:51          PAGE  9
+
+
+SYMBOL TABLE
+  LABEL                              TYPE        VALUE         VALUE          VALUE
+                                                 (hex)         (dec)          (text)
+
+CRAM0                             CONSTANT      00000000              0
+CRAM1                             CONSTANT      00000001              1
+CRAM2                             CONSTANT      00000002              2
+F002                              CONSTANT      00000222            546
+F004                              CONSTANT      00000292            658
+F039                              CONSTANT      00002990          10640
+F046                              CONSTANT      00002E12          11794
+F055                              CONSTANT      0000478A          18314
+F060                              CONSTANT      00005264          21092
+F061                              CONSTANT      000052A4          21156
+F076                              CONSTANT      000056A8          22184
+FSR0H                             CONSTANT      00000FEA           4074
+FSR0L                             CONSTANT      00000FE9           4073
+FSR1L                             CONSTANT      00000FE1           4065
+INDF0                             CONSTANT      00000FEF           4079
+PBSR                              CONSTANT      000000FE            254
+PDCNT                             CONSTANT      000000FF            255
+PFLAGS                            CONSTANT      000000FD            253
+PIDX0                             CONSTANT      000000F8            248
+PIDX1                             CONSTANT      000000F9            249
+PIDX2                             CONSTANT      000000FA            250
+PIDXLEN                           CONSTANT      000000FB            251
+PMIRROR                           CONSTANT      000000FC            252
+POSTDEC1                          CONSTANT      00000FE5           4069
+POSTINC1                          CONSTANT      00000FE6           4070
+PRODL                             CONSTANT      00000FF3           4083
+__16_BIT                          CONSTANT      00000001              1
+__18F8722                         CONSTANT      00000001              1
+__ACC_RAM_LOW_END                 CONSTANT      0000005F             95
+__ACC_RAM_LOW_START               CONSTANT      00000000              0
+__ACTIVE_BANK_ADDR                VARIABLE      FFFFFFFF             -1
+__ASSUMED_BANK_ADDR               VARIABLE      FFFFFFFF             -1
+__BANK_0                          CONSTANT      00000000              0
+__BANK_1                          CONSTANT      00000100            256
+__BANK_2                          CONSTANT      00000200            512
+__BANK_3                          CONSTANT      00000300            768
+__BANK_4                          CONSTANT      00000400           1024
+__BANK_5                          CONSTANT      00000500           1280
+__BANK_6                          CONSTANT      00000600           1536
+__BANK_7                          CONSTANT      00000700           1792
+__BANK_8                          CONSTANT      00000800           2048
+__BANK_9                          CONSTANT      00000900           2304
+__BANK_10                         CONSTANT      00000A00           2560
+__BANK_11                         CONSTANT      00000B00           2816
+__BANK_12                         CONSTANT      00000C00           3072
+__BANK_13                         CONSTANT      00000D00           3328
+__BANK_14                         CONSTANT      00000E00           3584
+__BANK_15                         CONSTANT      00000F00           3840
+__BANK_BITS                       CONSTANT      00000F00           3840
+__BANK_FIRST                      CONSTANT      00000000              0
+__BANK_INV                        CONSTANT      FFFFFFFF             -1
+__BANK_LAST                       CONSTANT      00000F00           3840
+gpasm-1.5.2 #1325 (Jan  7 2025)    patch4.asm   12/02/26  09:17:51          PAGE 10
+
+
+SYMBOL TABLE
+  LABEL                              TYPE        VALUE         VALUE          VALUE
+                                                 (hex)         (dec)          (text)
+
+__BANK_MASK                       CONSTANT      000000FF            255
+__BANK_SHIFT                      CONSTANT      00000008              8
+__BANK_SIZE                       CONSTANT      00000100            256
+__CODE_END                        CONSTANT      0001FFFF         131071
+__CODE_START                      CONSTANT      00000000              0
+__COMMON_RAM_END                  CONSTANT      0000005F             95
+__COMMON_RAM_START                CONSTANT      00000000              0
+__CONFIG_END                      CONSTANT      0030000D        3145741
+__CONFIG_START                    CONSTANT      00300000        3145728
+__EEPROM_END                      CONSTANT      00F003FF       15729663
+__EEPROM_START                    CONSTANT      00F00000       15728640
+__EXTENDED                        CONSTANT      00000001              1
+__GPUTILS_SVN_VERSION             CONSTANT      0000052D           1325
+__GPUTILS_VERSION_MAJOR           CONSTANT      00000001              1
+__GPUTILS_VERSION_MICRO           CONSTANT      00000002              2
+__GPUTILS_VERSION_MINOR           CONSTANT      00000005              5
+__IDLOCS_END                      CONSTANT      00200007        2097159
+__IDLOCS_START                    CONSTANT      00200000        2097152
+__NUM_BANKS                       CONSTANT      00000010             16
+__VECTOR_INT_HIGH                 CONSTANT      00000008              8
+__VECTOR_INT_LOW                  CONSTANT      00000018             24
+__VECTOR_RESET                    CONSTANT      00000000              0
+__WHILE_LOOP_COUNT_MAX            CONSTANT      000000FF            255
+p46_out                           ADDRESS       0000637E          25470
+patch_045_pre                     ADDRESS       00006300          25344
+patch_046_wrap                    ADDRESS       0000636C          25452
+patch_055_wrap                    ADDRESS       0000646C          25708
+patch_cmgd                        ADDRESS       00006436          25654
+patch_cmgd_strict                 ADDRESS       00006456          25686
+patch_idx_char                    ADDRESS       0000631C          25372
+pck_len_ok                        ADDRESS       00006394          25492
+pck_ng                            ADDRESS       000063C0          25536
+pck_nul                           ADDRESS       000063B2          25522
+pcm_all                           ADDRESS       0000644E          25678
+pcm_check                         ADDRESS       00006386          25478
+pcm_delete                        ADDRESS       000063C4          25540
+pcs_out                           ADDRESS       00006466          25702
+pdel_cr                           ADDRESS       00006404          25604
+pdel_ok                           ADDRESS       00006430          25648
+pdel_rd                           ADDRESS       00006422          25634
+pic_many                          ADDRESS       0000635C          25436
+pic_out                           ADDRESS       00006364          25444
+pic_quote                         ADDRESS       00006362          25442
+pwrap_cnt                         ADDRESS       00006482          25730
+pwrap_done                        ADDRESS       0000648E          25742
+pwrap_loop                        ADDRESS       00006470          25712
+str_cmgd_eq                       ADDRESS       00006492          25746
+
+
+MEMORY USAGE MAP ('X' = Used,  '-' = Unused)
+
+6300 : XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX
+gpasm-1.5.2 #1325 (Jan  7 2025)    patch4.asm   12/02/26  09:17:51          PAGE 11
+
+
+MEMORY USAGE MAP ('X' = Used,  '-' = Unused)
+
+6340 : XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX
+6380 : XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX
+63C0 : XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX
+6400 : XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX
+6440 : XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX XXXXXXXXXXXXXXXX
+6480 : XXXXXXXXXXXXXXXX XXXXXXXXXXXX---- ---------------- ----------------
+
+All other memory blocks unused.
+
+Program Memory Bytes Used:   412
+Program Memory Bytes Free: 130660
+
+
+Errors   :     0
+Warnings :     1 reported,     0 suppressed
+Messages :    25 reported,     0 suppressed
+
+
