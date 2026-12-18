@@ -1,0 +1,2409 @@
+; TaxiCall G3 v13 patch (PIC18F8722, MPLAB C18 firmware)
+; v13 (v12-dg-trace.md section 3 + v12-ng-trace.md section 5):
+;  - Diagnostic append hook moved from the F055 send phase
+;    (0x4DE0, unreachable for GAIN reports, which are generated
+;    and sent inside function 0x39BC) to the F056 entry
+;    (0x4E40, the confluence of all send paths). Every reply
+;    body gets a version marker " V13"; GAIN reports also get
+;    the DG diagnostic line; bodies that miss the GAIN
+;    condition (or exceed the DG length cap) get a self-report
+;    mark " DG! V13". Append is idempotent via the " V13"
+;    suffix check (0x39BC may call F056 twice on one body).
+;  - Reappearance outranks CMGD OK: the replied fingerprint
+;    is resolved ONLY by non-reappearance (a different head
+;    message in a later listing, or an empty REC READ listing),
+;    never by a CMGD OK response. Escalation/strict deletion
+;    success no longer resolves it.
+;  - Duplicate allowance is cumulative across firings, not
+;    per firing: a matching head is allowed while known
+;    distinct queued messages remain behind it (backlog from
+;    the drain +CMGL header / +CMTI count at reply time), or
+;    once ever (timing-window allowance), with a cumulative
+;    reply cap of 6 per fingerprint; beyond that the body is
+;    suppressed and escalation deletion is attempted (max 3).
+;  - The replied fingerprint no longer contains the captured
+;    index: body length + body[0..5] + sender length +
+;    sender[0..3]. The index is only a deletion candidate.
+;  - Drain reboot capture relaxed: an exact "reboot" line is
+;    captured in EXPECT_BODY, in EXPECT_HEADER (header
+;    classification failure), and as a partial line on
+;    mid-line timeout (stored prefix exactly "reboot").
+; v11 principle maintained: judgment is used only to choose
+; deletion / refire; it never blocks the walk. CMGR phase
+; (v9/v10) is NOT adopted. State RAM is bank 4
+; 0x0400-0x0428 (stock movlb values are {2,3,0xF} only; no
+; direct references to 0x0400-0x0428 in stock; stack at
+; 0x0E00; body/sender/line buffers cannot reach bank 4).
+; See v13-report.md.
+;
+; PFLAGS (0x2FD) bits (v8 semantics):
+;   0 = REC READ phase (M1), 1 = reply sent & deleted,
+;   2 = +CMTI seen (drain), 3 = drain aborted,
+;   4 = abnormal read this activation,
+;   5 = normal read this activation,
+;   6 = 046 consumed a line (result in {0,2,4}),
+;   7 = refire requested (consumer tail keeps 0x2BA).
+; patch6_045_pre preserves bits 7,1,0 across its clear; the wrap
+; clears bits 7,0 at firing entry and bit1 per activation.
+
+        list    p=18f8722
+
+F002    equ     0x0222          ; UART1 ring read (W=char or 0)
+F003    equ     0x0262          ; UART1 ring clear (called with BSR=2)
+F004    equ     0x0292          ; OK-line wait (W=1 if OK)
+F012    equ     0x0928          ; 25x red blink error signal
+F045    equ     0x2C66          ; SMS header capture (stock)
+F046    equ     0x2E12          ; SMS body read
+F061    equ     0x52A4          ; send RAM string
+F076    equ     0x56A8          ; copy ROM string to RAM
+F055    equ     0x478A          ; SMS processing (system B)
+F056    equ     0x4E40          ; SMS send
+F060    equ     0x5264          ; send ROM string
+F_TX    equ     0x5224          ; send one char (arg on FSR1 stack)
+F_GETSP equ     0x0D68          ; CLVL getter
+PBOOT   equ     0x60C4          ; v1: patch_boot_completed
+
+POSTDEC1 equ    0xFE5
+POSTINC1 equ    0xFE6
+POSTINC0 equ    0xFEE
+FSR0L   equ     0xFE9
+FSR0H   equ     0xFEA
+INDF0   equ     0xFEF
+PRODL   equ     0xFF3
+PRODH   equ     0xFF4
+TABLAT  equ     0xFF5
+TBLPTRL equ     0xFF6
+TBLPTRH equ     0xFF7
+TBLPTRU equ     0xFF8
+FSR1L   equ     0xFE1
+FSR1H   equ     0xFE2
+FSR2L   equ     0xFD9
+PLUSW1  equ     0xFE3
+PREDEC1 equ     0xFE4
+PORTA   equ     0xF80
+LATA    equ     0xF89
+BSR     equ     0xFE0
+
+; patch RAM (bank 2 offsets, used with BSR=2 and banked addressing ",1")
+PIDX0   equ     0xF8            ; 0x2F8 index digit 1 (ASCII)
+PIDX1   equ     0xF9            ; 0x2F9 index digit 2 (ASCII)
+PIDX2   equ     0xFA            ; 0x2FA index digit 3 (ASCII)
+PIDXLEN equ     0xFB            ; 0x2FB index length 1-3 / 0xFF invalid
+PMIRROR equ     0xFC            ; 0x2FC v4 quote mirror; v6: drain line cnt /
+                                ;       reboot-send round counter (dead after 045)
+PFLAGS  equ     0xFD            ; 0x2FD flags (see header)
+PBSR    equ     0xFE            ; 0x2FE saved BSR (movff full address 0x02FE)
+PDCNT   equ     0xFF            ; 0x2FF wrap iteration counter
+P046RES equ     0xB6            ; 0x02B6 function_046 result
+PSTRIKE equ     0xB7            ; 0x02B7 quarantined index (0xFF = none)
+P056STAT equ    0xD3            ; 0x02D3 056 send-confirmed flag
+P2DB    equ     0xDB            ; 0x2DB wait budget (ISR decrements)
+P2BA    equ     0xBA            ; 0x2BA SMS-check request count
+P2BC    equ     0xBC            ; 0x2BC sender length
+P2BB    equ     0xBB            ; 0x2BB body length
+FP_LEN  equ     0xA2            ; 0x02A2 fingerprint length
+FP_B0   equ     0xA3            ; 0x02A3 fingerprint body[0]
+FP_B1   equ     0xA4            ; 0x02A4 fingerprint body[1]
+FP_B2   equ     0xA5            ; 0x02A5 fingerprint body[2]
+FP_STATE equ    0xA6            ; 0x02A6 abnormal total + normal-seen
+ABN_SNAP equ    0xA7            ; 0x02A7 abnormal total at firing entry
+P11FLAGS equ    0xA8            ; 0x02A8 v11 flags (see header)
+FP_IDXHI equ    0xA9            ; 0x02A9 fingerprint index bits 8-9
+PREBOOT equ     0x6000          ; v1: patch_check_reboot
+; bank 4 state/diagnostic RAM (offsets, used with BSR=4)
+DG_R45  equ     0x00            ; 0x0400 last 045 result
+DG_IDX0 equ     0x01            ; 0x0401 captured index digits
+DG_IDX1 equ     0x02            ; 0x0402
+DG_IDX2 equ     0x03            ; 0x0403
+DG_IDXLEN equ   0x04            ; 0x0404 captured index length
+DG_CMGD equ     0x05            ; 0x0405 last CMGD F004 result (FF=none)
+DG_HDRS equ     0x06            ; 0x0406 drain +CMGL header count
+DG_CLASS equ    0x07            ; 0x0407 classification reason code
+DG_DUP  equ     0x08            ; 0x0408 duplicate count this firing
+RFP_STATE equ   0x09            ; 0x0409 bit7 valid, bit6 CMGD OK seen,
+                                ;        bit5 one-time allowance used,
+                                ;        bits0-2 escalation attempts
+RFP_LEN equ     0x0A            ; 0x040A replied fingerprint (no index):
+RFP_B0  equ     0x0B            ; 0x040B body[0..5]
+RFP_B1  equ     0x0C            ; 0x040C
+RFP_B2  equ     0x0D            ; 0x040D
+RFP_B3  equ     0x0E            ; 0x040E
+RFP_B4  equ     0x0F            ; 0x040F
+RFP_B5  equ     0x10            ; 0x0410
+RFP_SLEN equ    0x11            ; 0x0411 sender length
+RFP_S0  equ     0x12            ; 0x0412 sender[0..3]
+RFP_S1  equ     0x13            ; 0x0413
+RFP_S2  equ     0x14            ; 0x0414
+RFP_S3  equ     0x15            ; 0x0415
+RFP_BACKLOG equ 0x16            ; 0x0416 distinct queued behind at reply
+RFP_REPLIES equ 0x17            ; 0x0417 cumulative replies, this fingerprint
+CUR_LEN equ     0x18            ; 0x0418 current read fingerprint
+CUR_B0  equ     0x19            ; 0x0419 body[0..5]
+CUR_B1  equ     0x1A            ; 0x041A
+CUR_B2  equ     0x1B            ; 0x041B
+CUR_B3  equ     0x1C            ; 0x041C
+CUR_B4  equ     0x1D            ; 0x041D
+CUR_B5  equ     0x1E            ; 0x041E
+CUR_SLEN equ    0x1F            ; 0x041F sender length
+CUR_S0  equ     0x20            ; 0x0420 sender[0..3]
+CUR_S1  equ     0x21            ; 0x0421
+CUR_S2  equ     0x22            ; 0x0422
+CUR_S3  equ     0x23            ; 0x0423
+PEND_RB equ     0x24            ; 0x0424 pending reboot from drain
+DG_BSR  equ     0x25            ; 0x0425 F056-entry hook BSR save
+DG_W    equ     0x26            ; 0x0426 F056-entry hook W save
+DG_LEN  equ     0x27            ; 0x0427 F056-entry hook body length
+DG_CMTI equ     0x28            ; 0x0428 drain +CMTI count (backlog input)
+
+        org     0x64B0
+
+; ---------------------------------------------------------------------------
+; patch6_045_pre: hook H1 at 0x02C7E (function_045's CMGL send).
+; v8: clears index capture, preserves PFLAGS bits 7 (refire), 1
+; (reply sent) and 0 (REC READ phase) across the clear, and in
+; the REC READ phase rewrites the stacked F060 string pointer
+; (low at FSR1-2, high at FSR1-1) to str_cmgl_read before
+; shouldering the send. FSR0 is scratch here (function_045 and
+; function_060 do not rely on it across this call).
+; ---------------------------------------------------------------------------
+patch6_045_pre:
+        movff   BSR, 0x02FE
+        movlb   0x02
+        clrf    PIDX0, 1
+        clrf    PIDX1, 1
+        clrf    PIDX2, 1
+        clrf    PIDXLEN, 1
+        clrf    PMIRROR, 1
+        movf    PFLAGS, 0, 1
+        andlw   0x83                    ; keep refire+sent+phase
+        movwf   PFLAGS, 1
+        bcf     P11FLAGS, 0, 1          ; 045 outcome unknown yet
+        btfss   PFLAGS, 0, 1
+        bra     p8pre_send
+        movff   FSR1L, FSR0L            ; FSR0 = FSR1
+        movff   FSR1H, FSR0H
+        movlw   0xFF
+        addwf   FSR0L, 1, 0             ; FSR0 = FSR1-1 (ptr high)
+        movlw   0xFF
+        addwfc  FSR0H, 1, 0
+        movlw   high str_cmgl_read
+        movwf   INDF0, 0
+        movlw   0xFF
+        addwf   FSR0L, 1, 0             ; FSR0 = FSR1-2 (ptr low)
+        movlw   0xFF
+        addwfc  FSR0H, 1, 0
+        movlw   low str_cmgl_read
+        movwf   INDF0, 0
+p8pre_send:
+        movff   0x02FE, BSR
+        call    F060, 0
+        return
+
+; ---------------------------------------------------------------------------
+; patch6_046_wrap: hooks H3 at 0x048A0 (system B) and H3b at 0x0434C
+; (system A). v11: reloads the 046 budget (budget separation),
+; shoulders function_046 with blank-line re-reads (result 2 with
+; a CR/LF-only body re-reads the next line as the body, max 3),
+; runs the drain, then classifies the read as NORMAL (PFLAGS
+; bit5) or ABNORMAL (bit4) for deletion/refire choice ONLY.
+; The body is never neutralized for classification reasons, and
+; results 2/4 (and result 5 with a body) return W=0 so the
+; walk always runs on a captured body. The sole neutralization
+; is duplicate suppression: a body matching the replied
+; fingerprint (FP_STATE bit7, reply sent but deletion was
+; impossible) is silenced so the reply is not sent twice.
+; NORMAL = result in {0, 2 LF-terminated, 4} + valid captured
+; index (1-3 digits) + drain ended at OK (bit3=0) + body not
+; protocol-like. Result 2 with the budget exhausted is a
+; truncated read. BSR preserved for the caller.
+; ---------------------------------------------------------------------------
+patch6_046_wrap:
+        movff   BSR, 0x02FE
+        movlb   0x02
+        bcf     P11FLAGS, 2, 1          ; duplicate suppressed = 0
+        clrf    PRODH, 0                ; blank re-read count
+p11w_read:
+        movlb   0x02
+        setf    P2DB, 1                 ; budget separation: 046 reload
+        call    F046, 0                 ; W = result
+        movwf   PRODL, 0
+        movlb   0x02
+        movf    PRODL, 0, 0
+        sublw   0x02
+        bnz     p11w_done               ; only result 2 can be blank
+        movf    PRODH, 0, 0
+        sublw   0x03
+        bz      p11w_done               ; re-read cap reached
+        movlw   0x00                    ; body[0] at 0x0200
+        movwf   FSR0L, 0
+        movlw   0x02
+        movwf   FSR0H, 0
+        movf    INDF0, 0, 0
+        bz      p11w_blank              ; NUL: empty body
+        sublw   0x0D
+        bz      p11w_blank              ; CR-only body
+        movf    INDF0, 0, 0
+        sublw   0x0A
+        bnz     p11w_done               ; real short body: keep
+p11w_blank:
+        incf    PRODH, 1, 0
+        bra     p11w_read               ; next line is the body
+p11w_done:
+        movlb   0x02
+        clrf    P056STAT, 1             ; budget-out flag (drain
+        movf    P2DB, 0, 1              ; rewrites 0x2DB, capture now)
+        bnz     p11w_bok
+        incf    P056STAT, 1, 1
+p11w_bok:
+        movlb   0x02
+        movf    PRODL, 0, 0
+        movwf   P046RES, 1
+        bcf     PFLAGS, 5, 1            ; normal = 0
+        bcf     PFLAGS, 4, 1            ; abnormal = 0
+        bcf     PFLAGS, 6, 1            ; consumed = 0
+        movf    P046RES, 0, 1
+        bz      p11w_cons
+        sublw   0x02
+        bz      p11w_cons
+        movf    P046RES, 0, 1
+        sublw   0x04
+        bnz     p11w_drain
+p11w_cons:
+        bsf     PFLAGS, 6, 1            ; result in {0,2,4}
+p11w_drain:
+        call    p6_drain                ; F-A' (BSR=2 in/out)
+        movlb   0x02
+        ; ---- current fingerprint + duplicate detection ----
+        ; v13: fingerprint has no index (body len + body[0..5]
+        ; + sender len + sender[0..3]). A matching head is a
+        ; distinct queued message while the reply-time backlog
+        ; (drain headers + CMTI count) remains, or once ever
+        ; (timing-window allowance, cumulative across firings);
+        ; cumulative replies per fingerprint are capped at 6.
+        ; Beyond that, reappearance proves deletion ineffective
+        ; (CMGD OK never resolves the fingerprint) and the body
+        ; is suppressed + escalation-deleted.
+        call    p13_cur_store           ; CUR_* = this read
+        call    p13_rfp_match           ; Z=1: same as last replied
+        bnz     p13w_nomatch
+        movlb   0x04
+        incf    DG_DUP, 1, 1            ; fingerprint reappearance
+        movf    RFP_REPLIES, 0, 1
+        sublw   0x06                    ; cumulative reply cap 6
+        bz      p13w_suppress           ; replies == 6
+        bnc     p13w_suppress           ; replies > 6
+        movf    RFP_BACKLOG, 0, 1
+        bz      p13w_allow1             ; no known distinct queued
+        decf    RFP_BACKLOG, 1, 1       ; consume one distinct slot
+        incf    RFP_REPLIES, 1, 1
+        bra     p11w_class              ; distinct message: walk
+p13w_allow1:
+        btfsc   RFP_STATE, 5, 1
+        bra     p13w_suppress           ; one-time allowance used
+        bsf     RFP_STATE, 5, 1         ; consume it (cumulative)
+        incf    RFP_REPLIES, 1, 1
+        bra     p11w_class              ; timing-window message: walk
+p13w_nomatch:
+        ; Non-reappearance resolves the replied fingerprint:
+        ; a different head message (046 result in {0,2,4})
+        ; means the replied message is no longer at the head.
+        movlb   0x02
+        btfss   PFLAGS, 6, 1            ; result in {0,2,4}?
+        bra     p11w_class
+        movlb   0x04
+        clrf    RFP_STATE, 1            ; resolved by non-reappearance
+        clrf    RFP_BACKLOG, 1
+        clrf    RFP_REPLIES, 1
+        bra     p11w_class
+p13w_suppress:
+        movlb   0x02
+        bsf     P11FLAGS, 2, 1          ; duplicate: silence body
+        movlw   0x00
+        movwf   FSR0L, 0
+        movlw   0x02
+        movwf   FSR0H, 0
+        movlw   0x0A                    ; LF: hook/walk end silently
+        movwf   POSTINC0, 0
+        clrf    INDF0, 0                ; NUL guard for strstr scans
+        movlw   0x07                    ; class reason: duplicate
+        call    p13_set_class
+        call    p13_esc_delete          ; escalation delete (capped)
+        bra     p11w_abn
+p11w_class:
+        movlb   0x02
+        ; ---- classify (deletion/refire choice only) ----
+        movf    P046RES, 0, 1
+        sublw   0x05
+        bz      p13w_c1                 ; budget out
+        btfss   PFLAGS, 6, 1
+        bra     p13w_c2                 ; result not in {0,2,4}
+        btfsc   PFLAGS, 3, 1
+        bra     p13w_c3                 ; drain aborted
+        call    p11_check               ; Z=1: captured index valid
+        bnz     p13w_c4                 ; index invalid
+        movf    P046RES, 0, 1
+        sublw   0x02
+        bnz     p11w_proto
+        movf    P056STAT, 0, 1
+        bnz     p13w_c5                 ; result2 + budget out: truncated
+p11w_proto:
+        call    p8_proto                ; Z=1: protocol-like body
+        bz      p13w_c6                 ; protocol-like body
+        movlb   0x02
+        clrw                            ; class reason 0: normal
+        call    p13_set_class
+        bsf     PFLAGS, 5, 1            ; NORMAL read
+        bra     p11w_wret
+p13w_c1:
+        movlw   0x01
+        bra     p13w_cset
+p13w_c2:
+        movlw   0x02
+        bra     p13w_cset
+p13w_c3:
+        movlw   0x03
+        bra     p13w_cset
+p13w_c4:
+        movlw   0x04
+        bra     p13w_cset
+p13w_c5:
+        movlw   0x05
+        bra     p13w_cset
+p13w_c6:
+        movlw   0x06
+p13w_cset:
+        call    p13_set_class
+        bra     p11w_abn
+p11w_abn:
+        movlb   0x02
+        bsf     PFLAGS, 4, 1            ; ABNORMAL read (body kept)
+p11w_wret:
+        ; W for F055: walk runs on any captured body.
+        movf    P046RES, 0, 1
+        bz      p11w_zero               ; result 0
+        sublw   0x02
+        bz      p11w_zero               ; result 2: short body walks
+        movf    P046RES, 0, 1
+        sublw   0x04
+        bz      p11w_zero               ; result 4: long prefix walks
+        movf    P046RES, 0, 1
+        sublw   0x05
+        bnz     p11w_res
+        movf    P2BB, 0, 1
+        bnz     p11w_zero               ; result 5 with body: walks
+p11w_res:
+        movf    P046RES, 0, 1           ; W = 046 result restored
+        bra     p11w_ret
+p11w_zero:
+        clrw
+p11w_ret:
+        movff   0x02FE, BSR
+        return
+
+; ---------------------------------------------------------------------------
+; p6_prefix: compare len bytes at FSR0 (caller-preset base) with the
+; ROM pattern at TBLPTR (caller-preset). W = length on entry.
+; Returns Z=1 on match. Clobbers FSR0 (advances), TBLPTR, TABLAT, W.
+; Preserves PRODH/PRODL/PMIRROR/BSR. Caller checks length bounds.
+; ---------------------------------------------------------------------------
+p6_prefix:
+        movwf   PRODL, 0                ; PRODL = remaining (temp; see below)
+p6p_loop:
+        movf    PRODL, 0, 0
+        bz      p6p_match
+        tblrd*+
+        movf    TABLAT, 0, 0
+        subwf   POSTINC0, 0, 0          ; W = [FSR0] - pattern char
+        bnz     p6p_nomatch
+        decf    PRODL, 1, 0
+        bra     p6p_loop
+p6p_match:
+        iorlw   0x00                    ; Z=1 (W is 0 from decf path)
+        return
+p6p_nomatch:
+        iorlw   0x01                    ; Z=0
+        return
+
+; NOTE: p6_prefix uses PRODL as its counter. Callers that hold state
+; in PRODL across a prefix compare must not do so; the drain keeps
+; its char in PRODL only within p6d_rd (not across classify calls),
+; and p6_quar computes the numeric index after its prefix checks.
+
+; ---------------------------------------------------------------------------
+; p6_set_tbl: load TBLPTR from W=low, and the two following ROM bytes
+; are NOT used; instead callers load TBLPTR inline via the macro-like
+; sequence below. (Kept as inline code at call sites for clarity.)
+; ---------------------------------------------------------------------------
+
+; ---------------------------------------------------------------------------
+; p6_drain: F-A' complete-read drain.
+; Entry: BSR=2. Consumes the CMGL response remainder starting right
+; after function_046's body line, until the terminating OK / ERROR
+; line, a char-starved budget expiry, two mid-line budget expiries,
+; or 48 lines. State machine:
+;   EXPECT_HEADER: +CMGL -> EXPECT_BODY; +CMTI -> count, stay;
+;                  OK / ERROR / +CME / +CMS -> end; else discard.
+;   EXPECT_BODY:   +CMGL -> stay; +CMTI -> count, stay;
+;                  else -> body consumed, EXPECT_HEADER.
+; PRODH: bit7 state, bits5-4 mid-line timeout count, bits3-0 char
+; count (saturates 15). PMIRROR: completed-line count.
+; Sets PFLAGS bit2 (+CMTI seen) / bit3 (aborted).
+; ---------------------------------------------------------------------------
+p6_drain:
+        movlb   0x02
+        movlb   0x04
+        clrf    DG_HDRS, 1              ; header count reset
+        clrf    DG_CMTI, 1              ; v13: CMTI count reset
+        movlb   0x02
+        clrf    PMIRROR, 1
+        clrf    PRODH, 0
+        movf    P046RES, 0, 1           ; v7 plan E: result 4 stopped
+        sublw   0x04                    ; mid-body-line, so the first
+        bnz     p6d_line                ; residual line is body rest:
+        bsf     PRODH, 7, 0             ; start in EXPECT_BODY
+p6d_line:
+        movlw   0x32                    ; 50 ticks per line
+        movwf   P2DB, 1
+        movlw   0xF0
+        andwf   PRODH, 1, 0             ; char count = 0 (keep state/tocnt)
+p6d_rd:
+        clrwdt
+        movf    P2DB, 0, 1
+        bz      p6d_timeout
+        call    F002
+        movwf   PRODL, 0
+        iorlw   0x00
+        bz      p6d_rd                  ; no char yet
+        sublw   0x0A                    ; LF?
+        bz      p6d_eol
+        movf    PRODH, 0, 0
+        andlw   0x0F
+        sublw   0x07
+        bnc     p6d_nostore             ; count >= 8: prefix store full
+        movf    PRODH, 0, 0
+        andlw   0x0F
+        addlw   0x23
+        movwf   FSR0L, 0
+        movlw   0x03
+        movwf   FSR0H, 0
+        movf    PRODL, 0, 0
+        movwf   INDF0, 0
+p6d_nostore:
+        movf    PRODH, 0, 0
+        andlw   0x0F
+        sublw   0x0F
+        bz      p6d_rd                  ; count saturated at 15
+        incf    PRODH, 1, 0
+        bra     p6d_rd
+p6d_timeout:
+        movf    PRODH, 0, 0
+        andlw   0x0F
+        bz      p6d_abort               ; no chars at all: stream quiet
+        call    p6d_partial             ; partial-line classify
+        movlw   0x10
+        addwf   PRODH, 1, 0             ; mid-line timeout count++
+        movf    PRODH, 0, 0
+        andlw   0x30
+        sublw   0x20
+        bz      p6d_abort               ; second mid-line timeout
+        bra     p6d_line
+p6d_abort:
+        movlb   0x02
+        bsf     PFLAGS, 3, 1
+        return
+p6d_eol:
+        call    p6d_classify            ; W=1: drain end
+        iorlw   0x00
+        bnz     p6d_end
+        movlb   0x02
+        incf    PMIRROR, 1, 1
+        movf    PMIRROR, 0, 1
+        sublw   0x30                    ; 48 lines
+        bz      p6d_abort
+        bra     p6d_line
+p6d_end:
+        return
+
+; p6d_partial: classify a partial line (mid-line timeout). Only
+; +CMGL / +CMTI prefixes are honored. Entry BSR=2. Clobbers W/FSR0.
+p6d_partial:
+        movf    PRODH, 0, 0
+        andlw   0x0F
+        sublw   0x04
+        bc      p6dp_out                ; v7 plan A: count < 5: cannot match
+                                        ; (v6 had bnc: guard inverted)
+        movlw   low str_cmti
+        movwf   TBLPTRL, 0
+        movlw   high str_cmti
+        movwf   TBLPTRH, 0
+        movlw   upper str_cmti
+        movwf   TBLPTRU, 0
+        movlw   0x23
+        movwf   FSR0L, 0
+        movlw   0x03
+        movwf   FSR0H, 0
+        movlw   0x05
+        call    p6_prefix
+        bz      p6dp_cmti
+        movlw   low str_cmgl
+        movwf   TBLPTRL, 0
+        movlw   high str_cmgl
+        movwf   TBLPTRH, 0
+        movlw   upper str_cmgl
+        movwf   TBLPTRU, 0
+        movlw   0x23
+        movwf   FSR0L, 0
+        movlw   0x03
+        movwf   FSR0H, 0
+        movlw   0x05
+        call    p6_prefix
+        bnz     p6dp_out
+        movlb   0x04
+        incf    DG_HDRS, 1, 1           ; +CMGL header seen
+        movlb   0x02
+        bsf     PRODH, 7, 0             ; header seen -> EXPECT_BODY
+        return
+p6dp_cmti:
+        movlb   0x02
+        incf    P2BA, 1, 1
+        bsf     PFLAGS, 2, 1
+        movlb   0x04
+        incf    DG_CMTI, 1, 1           ; v13: backlog input
+        movlb   0x02
+        return
+p6dp_out:
+        ; v13: partial line exactly "reboot" (stored prefix,
+        ; count 6 or 7-with-CR) -> pending reboot capture.
+        call    p13_reboot_chk
+        return
+
+; p6d_classify: classify a complete line. Entry BSR=2.
+; Returns W=1 if the drain ends (OK/ERROR-class line in EXPECT_HEADER),
+; else W=0. Updates PRODH state bit and +CMTI accounting.
+p6d_classify:
+        ; +CMTI first (both states)
+        movf    PRODH, 0, 0
+        andlw   0x0F
+        sublw   0x04
+        bc      p6dc_notcmti            ; v7 plan A: count < 5 skips compare
+        movlw   low str_cmti
+        movwf   TBLPTRL, 0
+        movlw   high str_cmti
+        movwf   TBLPTRH, 0
+        movlw   upper str_cmti
+        movwf   TBLPTRU, 0
+        movlw   0x23
+        movwf   FSR0L, 0
+        movlw   0x03
+        movwf   FSR0H, 0
+        movlw   0x05
+        call    p6_prefix
+        bnz     p6dc_notcmti
+        movlb   0x02
+        incf    P2BA, 1, 1
+        bsf     PFLAGS, 2, 1
+        movlb   0x04
+        incf    DG_CMTI, 1, 1           ; v13: backlog input
+        movlb   0x02
+        retlw   0x00
+p6dc_notcmti:
+        ; +CMGL?
+        movf    PRODH, 0, 0
+        andlw   0x0F
+        sublw   0x04
+        bc      p6dc_notcmgl            ; v7 plan A: count < 5 skips compare
+        movlw   low str_cmgl
+        movwf   TBLPTRL, 0
+        movlw   high str_cmgl
+        movwf   TBLPTRH, 0
+        movlw   upper str_cmgl
+        movwf   TBLPTRU, 0
+        movlw   0x23
+        movwf   FSR0L, 0
+        movlw   0x03
+        movwf   FSR0H, 0
+        movlw   0x05
+        call    p6_prefix
+        bnz     p6dc_notcmgl
+        movlb   0x04
+        incf    DG_HDRS, 1, 1           ; +CMGL header seen
+        movlb   0x02
+        bsf     PRODH, 7, 0             ; -> EXPECT_BODY (or stay)
+        retlw   0x00
+p6dc_notcmgl:
+        btfsc   PRODH, 7, 0
+        bra     p6dc_body               ; EXPECT_BODY: body consumed
+        ; EXPECT_HEADER: OK exact?
+        movf    PRODH, 0, 0
+        andlw   0x0F
+        sublw   0x02
+        bz      p6dc_ok2
+        movf    PRODH, 0, 0
+        andlw   0x0F
+        sublw   0x03
+        bnz     p6dc_errchk
+        movlw   0x25
+        movwf   FSR0L, 0
+        movlw   0x03
+        movwf   FSR0H, 0
+        movf    INDF0, 0, 0             ; [0x325] must be CR
+        sublw   0x0D
+        bnz     p6dc_errchk
+        bra     p6dc_okchk
+p6dc_ok2:
+p6dc_okchk:
+        movlw   0x23
+        movwf   FSR0L, 0
+        movlw   0x03
+        movwf   FSR0H, 0
+        movf    POSTINC0, 0, 0
+        sublw   0x4F                    ; 'O'
+        bnz     p6dc_errchk
+        movf    INDF0, 0, 0
+        sublw   0x4B                    ; 'K'
+        bnz     p6dc_errchk
+        retlw   0x01                    ; OK: drain end
+p6dc_errchk:
+        ; ERROR / +CME / +CMS prefixes -> drain end
+        movf    PRODH, 0, 0
+        andlw   0x0F
+        sublw   0x04
+        bc      p6dc_cme                ; v7 plan A: count < 5: try 4-char prefixes
+        movlw   low str_error
+        movwf   TBLPTRL, 0
+        movlw   high str_error
+        movwf   TBLPTRH, 0
+        movlw   upper str_error
+        movwf   TBLPTRU, 0
+        movlw   0x23
+        movwf   FSR0L, 0
+        movlw   0x03
+        movwf   FSR0H, 0
+        movlw   0x05
+        call    p6_prefix
+        bz      p6dc_end
+p6dc_cme:
+        movf    PRODH, 0, 0
+        andlw   0x0F
+        sublw   0x03
+        bc      p6dc_other              ; v7 plan A: count < 4 skips compare
+        movlw   low str_cme
+        movwf   TBLPTRL, 0
+        movlw   high str_cme
+        movwf   TBLPTRH, 0
+        movlw   upper str_cme
+        movwf   TBLPTRU, 0
+        movlw   0x23
+        movwf   FSR0L, 0
+        movlw   0x03
+        movwf   FSR0H, 0
+        movlw   0x04
+        call    p6_prefix
+        bz      p6dc_end
+        movlw   low str_cms
+        movwf   TBLPTRL, 0
+        movlw   high str_cms
+        movwf   TBLPTRH, 0
+        movlw   upper str_cms
+        movwf   TBLPTRU, 0
+        movlw   0x23
+        movwf   FSR0L, 0
+        movlw   0x03
+        movwf   FSR0H, 0
+        movlw   0x04
+        call    p6_prefix
+        bz      p6dc_end
+p6dc_other:
+        ; v13: EXPECT_HEADER line exactly "reboot" (header
+        ; classification failed for the 2nd entry) -> capture.
+        call    p13_reboot_chk
+        retlw   0x00
+p6dc_end:
+        retlw   0x01
+p6dc_body:
+        bcf     PRODH, 7, 0             ; body consumed -> EXPECT_HEADER
+        ; exact "reboot" body line of a 2nd-or-later listing
+        ; entry -> pending reboot.
+        call    p13_reboot_chk
+        retlw   0x00
+
+; p13_reboot_chk: if the stored drain line at 0x0323 is exactly
+; "reboot" (char count 6, or 7 with stored[6]=CR), set PEND_RB.
+; Entry BSR=2, PRODH bits3-0 = char count. Clobbers W/FSR0/
+; PRODL/TBLPTR; preserves PRODH and BSR (=2 on exit).
+p13_reboot_chk:
+        movf    PRODH, 0, 0
+        andlw   0x0F
+        sublw   0x06
+        bz      p13rc_chk
+        movf    PRODH, 0, 0
+        andlw   0x0F
+        sublw   0x07
+        bnz     p13rc_out
+        movlw   0x29                    ; stored[6] at 0x0329 must be CR
+        movwf   FSR0L, 0
+        movlw   0x03
+        movwf   FSR0H, 0
+        movf    INDF0, 0, 0
+        sublw   0x0D
+        bnz     p13rc_out
+p13rc_chk:
+        movlw   low str_reboot
+        movwf   TBLPTRL, 0
+        movlw   high str_reboot
+        movwf   TBLPTRH, 0
+        movlw   upper str_reboot
+        movwf   TBLPTRU, 0
+        movlw   0x23
+        movwf   FSR0L, 0
+        movlw   0x03
+        movwf   FSR0H, 0
+        movlw   0x06
+        call    p6_prefix               ; Z=1: "reboot"
+        bnz     p13rc_out
+        movlb   0x04
+        movlw   0x01
+        movwf   PEND_RB, 1              ; pending reboot captured
+        movlb   0x02
+p13rc_out:
+        return
+
+; ---------------------------------------------------------------------------
+; p8_proto: protocol-body detection for the v8 normal-read
+; classification. Entry BSR=2. Returns Z=1 if the body at 0x0200
+; looks like a URC/protocol line or is CR/LF-only:
+;   '+' initial (all +-URCs and +CMGL headers), "AT+"/"AT*",
+;   RING / NO CARRIER / BUSY / NO ANSWER / CONNECT / ERROR,
+;   OK exact, digit+comma header tail, CR/LF-only.
+; Clobbers W/FSR0/PRODL/PRODH/TBLPTR. Body is NUL-terminated by
+; function_046, so fixed-length prefix compares are safe.
+; ---------------------------------------------------------------------------
+p8_proto:
+        movlw   0x00
+        movwf   FSR0L, 0
+        movlw   0x02
+        movwf   FSR0H, 0
+        movf    INDF0, 0, 0
+        sublw   0x2B                    ; '+'
+        bnz     p8p_scan0
+        goto    p8p_hit
+p8p_scan0:
+        ; CR/LF-only scan (body[0..3])
+        movlw   0x00
+        movwf   FSR0L, 0
+        movlw   0x02
+        movwf   FSR0H, 0
+p8p_scan:
+        movf    POSTINC0, 0, 0
+        movwf   PRODL, 0
+        bnz     p8p_sc1
+        goto    p8p_hit                 ; NUL: CR/LF only
+p8p_sc1:
+        xorlw   0x0D
+        bz      p8p_scan
+        movf    PRODL, 0, 0
+        xorlw   0x0A
+        bz      p8p_scan
+        ; digit + comma header tail?
+        movlw   0x00
+        movwf   FSR0L, 0
+        movlw   0x02
+        movwf   FSR0H, 0
+        movf    INDF0, 0, 0
+        sublw   0x39
+        bnc     p8p_at2                 ; > '9': not digit
+        movf    INDF0, 0, 0
+        sublw   0x2F
+        bc      p8p_at2                 ; < '0': not digit
+        movlw   0x01
+        movwf   FSR0L, 0
+        movlw   0x02
+        movwf   FSR0H, 0
+        movf    INDF0, 0, 0
+        sublw   0x2C                    ; ','
+        bz      p8p_hit
+p8p_at2:
+        ; "AT+" / "AT*"
+        movlw   0x00
+        movwf   FSR0L, 0
+        movlw   0x02
+        movwf   FSR0H, 0
+        movf    POSTINC0, 0, 0
+        sublw   0x41                    ; 'A'
+        bnz     p8p_words
+        movf    POSTINC0, 0, 0
+        sublw   0x54                    ; 'T'
+        bnz     p8p_words
+        movf    INDF0, 0, 0
+        sublw   0x2B                    ; '+'
+        bz      p8p_hit
+        movf    INDF0, 0, 0
+        sublw   0x2A                    ; '*'
+        bz      p8p_hit
+p8p_words:
+        ; OK exact
+        movlw   0x00
+        movwf   FSR0L, 0
+        movlw   0x02
+        movwf   FSR0H, 0
+        movf    POSTINC0, 0, 0
+        sublw   0x4F                    ; 'O'
+        bnz     p8p_ring
+        movf    POSTINC0, 0, 0
+        sublw   0x4B                    ; 'K'
+        bnz     p8p_ring
+        movf    INDF0, 0, 0
+        sublw   0x0D
+        bz      p8p_hit
+        movf    INDF0, 0, 0
+        iorlw   0x00
+        bz      p8p_hit
+p8p_ring:
+        movlw   low str_ring
+        movwf   TBLPTRL, 0
+        movlw   high str_ring
+        movwf   TBLPTRH, 0
+        movlw   upper str_ring
+        movwf   TBLPTRU, 0
+        movlw   0x00
+        movwf   FSR0L, 0
+        movlw   0x02
+        movwf   FSR0H, 0
+        movlw   0x04
+        call    p6_prefix
+        bz      p8p_hit
+        movlw   low str_nocarrier
+        movwf   TBLPTRL, 0
+        movlw   high str_nocarrier
+        movwf   TBLPTRH, 0
+        movlw   upper str_nocarrier
+        movwf   TBLPTRU, 0
+        movlw   0x00
+        movwf   FSR0L, 0
+        movlw   0x02
+        movwf   FSR0H, 0
+        movlw   0x0A
+        call    p6_prefix
+        bz      p8p_hit
+        movlw   low str_busy
+        movwf   TBLPTRL, 0
+        movlw   high str_busy
+        movwf   TBLPTRH, 0
+        movlw   upper str_busy
+        movwf   TBLPTRU, 0
+        movlw   0x00
+        movwf   FSR0L, 0
+        movlw   0x02
+        movwf   FSR0H, 0
+        movlw   0x04
+        call    p6_prefix
+        bz      p8p_hit
+        movlw   low str_noanswer
+        movwf   TBLPTRL, 0
+        movlw   high str_noanswer
+        movwf   TBLPTRH, 0
+        movlw   upper str_noanswer
+        movwf   TBLPTRU, 0
+        movlw   0x00
+        movwf   FSR0L, 0
+        movlw   0x02
+        movwf   FSR0H, 0
+        movlw   0x09
+        call    p6_prefix
+        bz      p8p_hit
+        movlw   low str_connect
+        movwf   TBLPTRL, 0
+        movlw   high str_connect
+        movwf   TBLPTRH, 0
+        movlw   upper str_connect
+        movwf   TBLPTRU, 0
+        movlw   0x00
+        movwf   FSR0L, 0
+        movlw   0x02
+        movwf   FSR0H, 0
+        movlw   0x07
+        call    p6_prefix
+        bz      p8p_hit
+        movlw   low str_error
+        movwf   TBLPTRL, 0
+        movlw   high str_error
+        movwf   TBLPTRH, 0
+        movlw   upper str_error
+        movwf   TBLPTRU, 0
+        movlw   0x00
+        movwf   FSR0L, 0
+        movlw   0x02
+        movwf   FSR0H, 0
+        movlw   0x05
+        call    p6_prefix
+        bz      p8p_hit
+        iorlw   0x01                    ; Z=0: not protocol-like
+        return
+p8p_hit:
+        iorlw   0x00                    ; Z=1 (W=0 on match paths)
+        return
+
+; ---------------------------------------------------------------------------
+; p11_idxnum: numeric captured index (1-3 digits) -> PRODL low,
+; PRODH high bits (0-3); invalid capture -> PRODL=0xFE,
+; PRODH=0xFF. Entry BSR=2. Clobbers W.
+; ---------------------------------------------------------------------------
+p11_idxnum:
+        movf    PIDXLEN, 0, 1
+        bz      p11i_ng
+        sublw   0x03
+        bnc     p11i_ng                 ; length > 3 (incl. 0xFF)
+        movf    PIDX0, 0, 1
+        andlw   0x0F
+        movwf   PRODL, 0
+        clrf    PRODH, 0
+        movf    PIDXLEN, 0, 1
+        sublw   0x01
+        bz      p11i_out
+        movf    PRODL, 0, 0
+        mullw   0x0A                    ; PRODH:PRODL = d0*10
+        movf    PIDX1, 0, 1
+        andlw   0x0F
+        addwf   PRODL, 1, 0
+        movlw   0x00
+        addwfc  PRODH, 1, 0
+        movf    PIDXLEN, 0, 1
+        sublw   0x02
+        bz      p11i_out
+        ; 3 digits: value = (d0*10+d1)*10 + d2 (max 999); the
+        ; 2-digit value is < 100 so PRODH is 0 here.
+        movf    PRODL, 0, 0
+        mullw   0x0A                    ; PRODH:PRODL = value*10
+        movf    PIDX2, 0, 1
+        andlw   0x0F
+        addwf   PRODL, 1, 0
+        movlw   0x00
+        addwfc  PRODH, 1, 0
+p11i_out2:
+        return
+p11i_ng:
+        movlw   0xFE
+        movwf   PRODL, 0
+        movlw   0xFF
+        movwf   PRODH, 0
+p11i_out:
+        return
+
+; ---------------------------------------------------------------------------
+; p8_fp_store: store current fingerprint (index in PRODH:PRODL
+; on entry via p11_idxnum, length 0x2BB, body[0..2]) and set
+; normal-seen. Entry BSR=2. Clobbers W/FSR0.
+; ---------------------------------------------------------------------------
+p8_fp_store:
+        movf    PRODL, 0, 0
+        movwf   PSTRIKE, 1
+        movf    PRODH, 0, 0
+        movwf   FP_IDXHI, 1
+        movf    P2BB, 0, 1
+        movwf   FP_LEN, 1
+        movlw   0x00
+        movwf   FSR0L, 0
+        movlw   0x02
+        movwf   FSR0H, 0
+        movf    POSTINC0, 0, 0
+        movwf   FP_B0, 1
+        movf    POSTINC0, 0, 0
+        movwf   FP_B1, 1
+        movf    INDF0, 0, 0
+        movwf   FP_B2, 1
+        bsf     FP_STATE, 4, 1          ; normal seen
+        return
+
+; ---------------------------------------------------------------------------
+; p8_fp_match: Z=1 if current read matches the stored fingerprint
+; (index in PRODH:PRODL on entry) and normal-seen is set.
+; Entry BSR=2. Clobbers W/FSR0.
+; ---------------------------------------------------------------------------
+p8_fp_match:
+        btfss   FP_STATE, 4, 1
+        bra     p8m_no
+        movf    PSTRIKE, 0, 1
+        subwf   PRODL, 0, 0
+        bnz     p8m_no
+        movf    FP_IDXHI, 0, 1
+        subwf   PRODH, 0, 0
+        bnz     p8m_no
+        movf    FP_LEN, 0, 1
+        subwf   P2BB, 0, 1
+        bnz     p8m_no
+        movlw   0x00
+        movwf   FSR0L, 0
+        movlw   0x02
+        movwf   FSR0H, 0
+        movf    POSTINC0, 0, 0
+        subwf   FP_B0, 0, 1
+        bnz     p8m_no
+        movf    POSTINC0, 0, 0
+        subwf   FP_B1, 0, 1
+        bnz     p8m_no
+        movf    INDF0, 0, 0
+        subwf   FP_B2, 0, 1
+        bnz     p8m_no
+        iorlw   0x00                    ; Z=1
+        return
+p8m_no:
+        iorlw   0x01                    ; Z=0
+        return
+
+; ---------------------------------------------------------------------------
+; patch6_055_wrap: hook H5 at 0x028B2. v11 judgment per activation:
+;  - reply sent & deleted (bit1): clear fingerprint state, next.
+;  - reply sent, not deleted (P11FLAGS bit1, index invalid):
+;    store replied-fingerprint, reserve refire, phase end.
+;  - normal read (bit5), no reply: fingerprint match -> strict
+;    delete (two identical normal reads); else store fingerprint
+;    and re-read next activation.
+;  - abnormal read (bit4) or 045 result 4: count per index;
+;    re-read up to 4 per firing; 8 abnormal reads in total ->
+;    strict delete (poison purge; invalid index -> give up
+;    without refire). Per-firing cap hit -> refire (bit7).
+;  - nothing consumed: +CMTI counted (bit2) -> next; alignment
+;    retries (F003 + relist) up to 3; then phase end: UNREAD ->
+;    REC READ phase (M1), READ -> end (045 result 5 -> refire).
+; Activation cap 24 per firing (cap hit with pending state ->
+; refire). The consumer tail (patch8_ctail) honors bit7.
+; ---------------------------------------------------------------------------
+patch6_055_wrap:
+        movlb   0x02
+        movlb   0x04
+        clrf    PEND_RB, 1              ; pending reboot reset
+        clrf    DG_DUP, 1               ; duplicate count reset (per firing)
+        movlb   0x02
+        clrf    PDCNT, 1
+        bcf     PFLAGS, 7, 1            ; refire = 0
+        bcf     PFLAGS, 0, 1            ; phase = UNREAD
+        movf    FP_STATE, 0, 1
+        andlw   0x0F
+        movwf   ABN_SNAP, 1             ; abnormal total snapshot
+        movf    FP_STATE, 0, 1
+        andlw   0x9F                    ; alignment retries = 0
+        movwf   FP_STATE, 1             ; (FP_STATE bits5-6)
+p8wrap_loop:
+        movlb   0x02
+        bcf     PFLAGS, 1, 1            ; per-activation reply reset
+        bcf     P11FLAGS, 1, 1          ; per-activation send reset
+        call    F055, 0
+        movlb   0x02
+        call    p13_exec_pending        ; drain-captured reboot
+        movlb   0x02
+        btfsc   PFLAGS, 1, 1
+        bra     p8wrap_sent
+        btfsc   P11FLAGS, 1, 1
+        bra     p11wrap_sentnd          ; sent but not deleted
+        btfsc   PFLAGS, 5, 1
+        bra     p8wrap_normal
+        btfsc   PFLAGS, 4, 1
+        bra     p8wrap_abn
+        ; 045-only outcomes (046 did not run): P046RES = 045 result
+        movf    P046RES, 0, 1
+        sublw   0x04
+        bz      p8wrap_abn              ; sender >11: abnormal bucket
+        movf    P046RES, 0, 1           ; reload (v8 double-apply fix)
+        sublw   0x05
+        bz      p8wrap_align            ; budget out: alignment retry
+        movf    P046RES, 0, 1
+        sublw   0x02
+        bz      p8wrap_align            ; other budget shape: retry
+        ; result 1 (or other): phase end, unless +CMTI counted
+        btfsc   PFLAGS, 2, 1
+        bra     p8wrap_next
+        bra     p8wrap_phase
+p8wrap_sent:
+        movlb   0x02
+        movlw   0xFF
+        movwf   PSTRIKE, 1
+        clrf    FP_STATE, 1
+        bra     p8wrap_next
+p11wrap_sentnd:
+        movlb   0x02
+        ; fingerprint from CUR_* captured before the reply
+        ; overwrote the body buffer (v11 stored the reply text).
+        ; FP_* (no-reaction two-match) keeps the index as slot
+        ; identity; the replied fingerprint RFP_* has no index.
+        call    p11_idxnum              ; PRODL/PRODH = index
+        movlb   0x02
+        movf    PRODL, 0, 0
+        movwf   PSTRIKE, 1
+        movf    PRODH, 0, 0
+        movwf   FP_IDXHI, 1
+        movff   0x0418, 0x02A2          ; FP_LEN = CUR_LEN
+        movff   0x0419, 0x02A3          ; FP_B0..B2 = CUR_B0..B2
+        movff   0x041A, 0x02A4
+        movff   0x041B, 0x02A5
+        bsf     FP_STATE, 4, 1          ; normal-seen (fp_store equiv)
+        movf    FP_STATE, 0, 1
+        andlw   0x0F
+        addlw   0x01                    ; abnormal total + 1 (bound)
+        iorlw   0x90                    ; normal-seen + replied mark
+        movwf   FP_STATE, 1
+        movf    FP_STATE, 0, 1
+        andlw   0x0F
+        movwf   ABN_SNAP, 1
+        sublw   0x08
+        bnc     p11wrap_sndgive         ; bound reached: stop refire
+        bsf     PFLAGS, 7, 1            ; refire reserved
+        bra     p8wrap_phase
+p11wrap_sndgive:
+        clrf    FP_STATE, 1
+        bra     p8wrap_phase            ; no refire: wait for +CMTI
+p8wrap_normal:
+        movlb   0x02
+        call    p11_idxnum               ; PRODL = index
+        call    p8_fp_match
+        bnz     p8wrap_store
+        call    p11_strict              ; two identical normal reads
+        movlb   0x02
+        movlw   0xFF
+        movwf   PSTRIKE, 1
+        clrf    FP_STATE, 1
+        bra     p8wrap_next
+p8wrap_store:
+        movlb   0x02
+        call    p11_idxnum
+        call    p8_fp_store
+        movf    FP_STATE, 0, 1
+        andlw   0x10                    ; normal read resets abnormal
+        movwf   FP_STATE, 1             ; total (keep normal-seen)
+        clrf    ABN_SNAP, 1
+        bra     p8wrap_next
+p8wrap_abn:
+        movlb   0x02
+        call    p11_idxnum              ; index (0xFFFE = invalid)
+        movf    PSTRIKE, 0, 1
+        subwf   PRODL, 0, 0
+        bnz     p11wrap_newb
+        movf    FP_IDXHI, 0, 1
+        subwf   PRODH, 0, 0
+        bz      p8wrap_abn2
+p11wrap_newb:
+        movf    PRODL, 0, 0             ; new index bucket
+        movwf   PSTRIKE, 1
+        movf    PRODH, 0, 0
+        movwf   FP_IDXHI, 1
+        clrf    FP_STATE, 1
+        clrf    ABN_SNAP, 1
+p8wrap_abn2:
+        movf    FP_STATE, 0, 1
+        andlw   0x0F
+        movwf   PRODL, 0
+        incf    PRODL, 1, 0             ; total++
+        movf    FP_STATE, 0, 1
+        andlw   0xF0                    ; keep seen/retries bits
+        iorwf   PRODL, 0, 0
+        movwf   FP_STATE, 1
+        movf    FP_STATE, 0, 1
+        andlw   0x0F
+        sublw   0x08
+        bnc     p8wrap_purge             ; total >= 8: purge bound
+        movf    FP_STATE, 0, 1
+        andlw   0x0F
+        subwf   ABN_SNAP, 0, 1          ; per-firing = total - snap
+        sublw   0x04
+        bnc     p8wrap_refire            ; per-firing >= 4
+        bra     p8wrap_next
+p8wrap_purge:
+        movlb   0x02
+        movf    PSTRIKE, 0, 1
+        sublw   0xFE
+        bnz     p11wrap_purge2
+        movf    FP_IDXHI, 0, 1
+        sublw   0xFF
+        bz      p8wrap_giveup           ; invalid index: cannot delete
+p11wrap_purge2:
+        call    p11_strict
+        movlb   0x02
+        movlw   0xFF
+        movwf   PSTRIKE, 1
+        clrf    FP_STATE, 1
+        bra     p8wrap_next
+p8wrap_giveup:
+        movlw   0xFF
+        movwf   PSTRIKE, 1
+        clrf    FP_STATE, 1
+        bra     p8wrap_phase            ; no refire: wait for +CMTI
+p8wrap_refire:
+        bsf     PFLAGS, 7, 1
+        bra     p8wrap_phase
+p8wrap_align:
+        btfsc   PFLAGS, 2, 1
+        bra     p8wrap_next
+        movf    FP_STATE, 0, 1
+        andlw   0x60
+        sublw   0x60
+        bz      p8wrap_alignend         ; retries == 3
+        movlw   0x20
+        addwf   FP_STATE, 1, 1          ; retries++
+        movlb   0x02
+        call    F003, 0
+        bra     p8wrap_loop
+p8wrap_alignend:
+        bsf     PFLAGS, 7, 1            ; refire after phase sweep
+        bra     p8wrap_phase
+p8wrap_phase:
+        movlb   0x02
+        btfsc   PFLAGS, 0, 1
+        bra     p8wrap_done              ; READ phase done
+        bsf     PFLAGS, 0, 1            ; -> REC READ phase (M1)
+        movf    FP_STATE, 0, 1
+        andlw   0x9F                    ; alignment retries reset
+        movwf   FP_STATE, 1
+        bra     p8wrap_next
+p8wrap_next:
+        movlb   0x02
+        incf    PDCNT, 1, 1
+        movf    PDCNT, 0, 1
+        sublw   0x18                    ; 24 activations
+        bz      p8wrap_cap
+        bra     p8wrap_loop
+p8wrap_cap:
+        ; cap hit: refire if state pending (fingerprint stored or
+        ; abnormal count > 0 or UNREAD phase unfinished)
+        btfss   PFLAGS, 0, 1
+        bsf     PFLAGS, 7, 1
+        movf    FP_STATE, 0, 1
+        iorlw   0x00
+        bz      p8wrap_done
+        bsf     PFLAGS, 7, 1
+p8wrap_done:
+        movlb   0x02
+        return
+
+; ---------------------------------------------------------------------------
+; patch8_ctail: hook at 0x28C6 (consumer tail; replaces clrf 0x2BA
+; + bcf 0x8F,3). If the wrap requested a refire (PFLAGS bit7),
+; keep 0x2BA nonzero and reload the display timer (1055 ticks,
+; ~25 s) plus the +CMTI LED parameters, reserving the next
+; firing; otherwise clear 0x2BA as stock. Shoulders bcf 0x8F,3.
+; ---------------------------------------------------------------------------
+patch8_ctail:
+        movff   BSR, 0x02FE
+        movlb   0x02
+        btfss   PFLAGS, 7, 1
+        bra     p8ct_clear
+        bcf     PFLAGS, 7, 1
+        movf    P2BA, 0, 1
+        bnz     p8ct_timer
+        incf    P2BA, 1, 1
+p8ct_timer:
+        movlw   0x1F
+        movwf   0xD7, 1                 ; 0x2D7 = 1055 low
+        movlw   0x04
+        movwf   0xD8, 1                 ; 0x2D8 = 1055 high
+        movlw   0x01
+        movwf   0xDD, 1                 ; LED params as +CMTI handling
+        movlw   0x03
+        movwf   0xDE, 1
+        movlw   0x1E
+        movwf   0xDF, 1
+        bra     p8ct_out
+p8ct_clear:
+        clrf    P2BA, 1
+p8ct_out:
+        bcf     0x8F, 3, 0              ; shoulder (SWDTE restore)
+        movff   0x02FE, BSR
+        return
+
+; ---------------------------------------------------------------------------
+patch8_cmgd:
+        movff   BSR, 0x02FE
+        movlb   0x02
+        bsf     P11FLAGS, 1, 1          ; a reply went out via 056
+        call    p13_rfp_store           ; replied fingerprint = CUR_*
+        call    p11_check               ; Z=1: captured index valid
+        bnz     p13cm_invalid
+        call    p11_delete              ; W = F004 result
+        movlb   0x04
+        movwf   DG_CMGD, 1              ; record CMGD result
+        movlb   0x02
+        sublw   0x01
+        bnz     p8cm_out                ; delete failed: bit1 stays 0,
+                                        ; wrap routes to sentnd+refire
+        bsf     PFLAGS, 1, 1            ; sent and deleted (verified)
+        movlb   0x04
+        bsf     RFP_STATE, 6, 1         ; CMGD OK seen (not resolution)
+        movlb   0x02
+        bra     p8cm_out
+p13cm_invalid:
+        movlb   0x04
+        movlw   0xFF
+        movwf   DG_CMGD, 1              ; no deletion attempted
+        movlb   0x02
+p8cm_out:
+        movff   0x02FE, BSR
+        return
+
+; ---------------------------------------------------------------------------
+; patch8_f056_fix: hook at 0x4FB2 (function_056 completion
+; mismatch path; replaces call F012 + call F003 + bra collect).
+; Shoulders F012 + F003, resets the collection index local[1]=0,
+; and returns; the caller then branches to the '+' wait at
+; 0x4EE2 (budget reloaded there), so a +CMTI arriving before
+; +CMGS no longer wedges the collection buffer head.
+; ---------------------------------------------------------------------------
+patch8_f056_fix:
+        movff   BSR, 0x02FE
+        call    F012, 0
+        movlb   0x02
+        call    F003, 0
+        movlw   0x01
+        clrf    0xDB, 0                 ; PLUSW1[1] = collection index
+        movff   0x02FE, BSR
+        return
+
+; ---------------------------------------------------------------------------
+; patch6_boot_init: boot hook at 0x01D8C. Shoulders the v1 boot
+; completion (reboot-completed send), then initializes v6 RAM.
+; ---------------------------------------------------------------------------
+patch6_boot_init:
+        movff   BSR, 0x02FE
+        call    PBOOT, 0
+        movlb   0x02
+        movlw   0xFF
+        movwf   PSTRIKE, 1
+        clrf    PFLAGS, 1
+        clrf    P056STAT, 1
+        clrf    FP_STATE, 1
+        clrf    ABN_SNAP, 1
+        clrf    FP_LEN, 1
+        clrf    P11FLAGS, 1
+        clrf    FP_IDXHI, 1
+        movlw   0x00                    ; clear bank4 state 0x0400-0x0428
+        movwf   FSR0L, 0
+        movlw   0x04
+        movwf   FSR0H, 0
+        movlw   0x29
+        movwf   PRODL, 0
+p13boot_clr:
+        clrf    POSTINC0, 0
+        decfsz  PRODL, 1, 0
+        bra     p13boot_clr
+        movlb   0x04
+        movlw   0xFF
+        movwf   DG_CMGD, 1              ; no CMGD yet
+        movlb   0x02
+        movff   0x02FE, BSR
+        return
+
+; ---------------------------------------------------------------------------
+; patch6_clvl_wrap: F-F. Hooks at 0x01C26 / 0x0340C / 0x039CC.
+; Shoulders the CLVL getter; for a nonzero result, validates the
+; collected line shape at 0x0323 (" <d>\r" or " <dd>\r") and
+; clamps values >= 10 to 0 (rejected), so the report generator's
+; SP>9 skip path is unreachable. BSR preserved; W = result.
+; ---------------------------------------------------------------------------
+patch6_clvl_wrap:
+        movff   BSR, 0x02FE
+        call    F_GETSP, 0
+        movwf   PRODL, 0
+        iorlw   0x00
+        bz      p6c_out                 ; 0: return as-is
+        movlb   0x03
+        movf    0x25, 0, 1             ; [0x325]
+        sublw   0x0D
+        bz      p6c_out                 ; CR: 1-digit shape, accept
+        movf    0x25, 0, 1
+        sublw   0x39
+        bnc     p6c_reject              ; > '9'
+        movf    0x25, 0, 1
+        sublw   0x2F
+        bc      p6c_reject              ; < '0'
+        movf    0x26, 0, 1             ; [0x326]
+        sublw   0x0D
+        bnz     p6c_reject              ; not CR
+        movf    PRODL, 0, 0
+        sublw   0x09
+        bnc     p6c_reject              ; value > 9: clamp to reject
+        bra     p6c_out
+p6c_reject:
+        clrf    PRODL, 0
+p6c_out:
+        movf    PRODL, 0, 0
+        movff   0x02FE, BSR
+        return
+
+; ---------------------------------------------------------------------------
+; patch6_g1_esc: G1, hook H9 at 0x04EA0 (function_056 prompt-wait
+; timeout). Sends ESC to abort the module's SMS-body input state,
+; drains the response for 42 ticks, then shoulders function_012.
+; ---------------------------------------------------------------------------
+patch6_g1_esc:
+        movff   BSR, 0x02FE
+        movlb   0x02
+        movlw   0x1B                    ; ESC
+        movwf   POSTINC1, 0
+        call    F_TX, 0
+        movf    POSTDEC1, 1, 0
+        movlw   0x2A                    ; 42 ticks
+        movwf   P2DB, 1
+p6g1_rd:
+        clrwdt
+        movf    P2DB, 0, 1
+        bz      p6g1_done
+        call    F002, 0
+        bra     p6g1_rd
+p6g1_done:
+        call    F012, 0                 ; shoulder: error blink
+        movff   0x02FE, BSR
+        return
+
+; ---------------------------------------------------------------------------
+; patch6_cmgs_ok: G2' confirm hook H7 at 0x04FA8 (+CMGS match path
+; only). Shoulders the OK wait, records send confirmation, and
+; preserves W (used at 0x04FAC) and BSR.
+; ---------------------------------------------------------------------------
+patch6_cmgs_ok:
+        movff   BSR, 0x02FE
+        call    F004, 0
+        movwf   PRODL, 0
+        movlb   0x02
+        movlw   0x01
+        movwf   P056STAT, 1
+        movf    PRODL, 0, 0
+        movff   0x02FE, BSR
+        return
+
+; ---------------------------------------------------------------------------
+; patch6_reboot_send: G2'. Hooks H8 at 0x6078 and H8b at 0x6156
+; (the reboot patch's two function_056 calls). Clears P056STAT,
+; shoulders function_056, and if the send is unconfirmed waits up
+; to 3 rounds x 255 ticks for +CMGS / ERROR-class line heads.
+; +CMTI lines met while waiting are counted into 0x2BA.
+; ---------------------------------------------------------------------------
+patch6_reboot_send:
+        movff   BSR, 0x02FE
+        movlb   0x02
+        clrf    P056STAT, 1
+        call    F056, 0
+        movlb   0x02
+        movf    P056STAT, 0, 1
+        bnz     p6rs_out                ; confirmed: no wait
+        movlw   0x03
+        movwf   PMIRROR, 1              ; rounds left
+p6rs_round:
+        movlw   0xFF
+        movwf   P2DB, 1                 ; 255 ticks
+        clrf    PRODH, 0                ; line char count
+p6rs_rd:
+        clrwdt
+        movf    P2DB, 0, 1
+        bz      p6rs_next
+        call    F002, 0
+        movwf   PRODL, 0
+        iorlw   0x00
+        bz      p6rs_rd
+        sublw   0x0A
+        bz      p6rs_eol
+        movf    PRODH, 0, 0
+        sublw   0x05
+        bnc     p6rs_cnt                ; count >= 6: prefix store full
+        movf    PRODH, 0, 0
+        addlw   0x23
+        movwf   FSR0L, 0
+        movlw   0x03
+        movwf   FSR0H, 0
+        movf    PRODL, 0, 0
+        movwf   INDF0, 0
+p6rs_cnt:
+        movf    PRODH, 0, 0
+        sublw   0x0F
+        bz      p6rs_rd
+        incf    PRODH, 1, 0
+        bra     p6rs_rd
+p6rs_eol:
+        call    p6rs_classify           ; W=1: stop waiting
+        iorlw   0x00
+        bnz     p6rs_out
+        clrf    PRODH, 0
+        bra     p6rs_rd
+p6rs_next:
+        decfsz  PMIRROR, 1, 1
+        bra     p6rs_round
+p6rs_out:
+        movff   0x02FE, BSR
+        return
+
+; p6rs_classify: W=1 if the line head confirms send outcome
+; (+CMGS, or ERROR/+CMS/+CME failure), else W=0 (+CMTI counted).
+p6rs_classify:
+        movf    PRODH, 0, 0
+        sublw   0x04
+        bc      p6rc_short              ; v7 plan A: count < 5 skips 5-char compares
+        movlw   low str_cmgs
+        movwf   TBLPTRL, 0
+        movlw   high str_cmgs
+        movwf   TBLPTRH, 0
+        movlw   upper str_cmgs
+        movwf   TBLPTRU, 0
+        movlw   0x23
+        movwf   FSR0L, 0
+        movlw   0x03
+        movwf   FSR0H, 0
+        movlw   0x05
+        call    p6_prefix
+        bz      p6rc_stop
+        movlw   low str_cmti
+        movwf   TBLPTRL, 0
+        movlw   high str_cmti
+        movwf   TBLPTRH, 0
+        movlw   upper str_cmti
+        movwf   TBLPTRU, 0
+        movlw   0x23
+        movwf   FSR0L, 0
+        movlw   0x03
+        movwf   FSR0H, 0
+        movlw   0x05
+        call    p6_prefix
+        bnz     p6rc_err
+        movlb   0x02
+        incf    P2BA, 1, 1
+        retlw   0x00
+p6rc_err:
+        movlw   low str_error
+        movwf   TBLPTRL, 0
+        movlw   high str_error
+        movwf   TBLPTRH, 0
+        movlw   upper str_error
+        movwf   TBLPTRU, 0
+        movlw   0x23
+        movwf   FSR0L, 0
+        movlw   0x03
+        movwf   FSR0H, 0
+        movlw   0x05
+        call    p6_prefix
+        bz      p6rc_stop
+p6rc_short:
+        movf    PRODH, 0, 0
+        sublw   0x03
+        bc      p6rc_cont               ; v7 plan A: count < 4 skips compare
+        movlw   low str_cme
+        movwf   TBLPTRL, 0
+        movlw   high str_cme
+        movwf   TBLPTRH, 0
+        movlw   upper str_cme
+        movwf   TBLPTRU, 0
+        movlw   0x23
+        movwf   FSR0L, 0
+        movlw   0x03
+        movwf   FSR0H, 0
+        movlw   0x04
+        call    p6_prefix
+        bz      p6rc_stop
+        movlw   low str_cms
+        movwf   TBLPTRL, 0
+        movlw   high str_cms
+        movwf   TBLPTRH, 0
+        movlw   upper str_cms
+        movwf   TBLPTRU, 0
+        movlw   0x23
+        movwf   FSR0L, 0
+        movlw   0x03
+        movwf   FSR0H, 0
+        movlw   0x04
+        call    p6_prefix
+        bz      p6rc_stop
+p6rc_cont:
+        retlw   0x00
+p6rc_stop:
+        retlw   0x01
+
+; ---------------------------------------------------------------------------
+; patch6_g3: G3. Called from H10 at 0x1460 (function_029 software
+; branch entry). If RA2=1 (module powered), load the original 633
+; tick budget; if RA2=0, assert CM_PWR_ON (LATA3) and load the POR
+; budget 1266. Returns BSR=2 for the wait loop at 0x146A.
+; ---------------------------------------------------------------------------
+patch6_g3:
+        movlb   0x02
+        btfsc   PORTA, 2, 0             ; RA2 = module power state
+        bra     p6g3_633
+        bsf     LATA, 3, 0              ; CM_PWR_ON
+        movlw   0xF2
+        movwf   0xD7, 1
+        movlw   0x04
+        movwf   0xD8, 1
+        return
+p6g3_633:
+        movlw   0x79
+        movwf   0xD7, 1
+        movlw   0x02
+        movwf   0xD8, 1
+        return
+
+; ---------------------------------------------------------------------------
+; patch11_spin: hook at 0x47AC (F055 front-section entry label_840;
+; caller branches to 0x486A after the call). Session state
+; 0x2BD==1 is converted to 2 with the session budget cleared, so
+; the +CMTI front wait (whose triggering line F003 already wiped)
+; never spins. patch11_045call then restores 0x2BD=1 when a
+; message was captured, or closes the session RAM (0x2BD=0) on
+; an empty listing; EEPROM write mode is untouched either way,
+; so the 2nd pass never clears write mode. Exit BSR=2.
+; ---------------------------------------------------------------------------
+patch11_spin:
+        movlb   0x02
+        decf    0xBD, 0, 1              ; 0x2BD == 1?
+        bnz     p11spin_out
+        movlw   0x02
+        movwf   0xBD, 1
+        clrf    0xEC, 1                 ; session budget clear
+        clrf    0xED, 1
+p11spin_out:
+        return
+
+; ---------------------------------------------------------------------------
+; patch11_045call: hook at 0x487E (F055's call function_045).
+; Shoulders the stock header capture, records the result in
+; P046RES for the wrap (045-only outcomes), sets P11FLAGS bit0
+; on a nonzero result, and settles the session state converted
+; by patch11_spin: captured (result 0) -> 0x2BD=1 restored;
+; empty/budget/sender-too-long -> 0x2BD=0, so F055 exits before
+; the send phase and EEPROM write mode is preserved.
+; W = 045 result, BSR preserved.
+; ---------------------------------------------------------------------------
+patch11_045call:
+        movff   BSR, 0x02FE
+        call    F045, 0                 ; W = result
+        movwf   PRODL, 0
+        movlb   0x02
+        movf    PRODL, 0, 0
+        movwf   P046RES, 1
+        movlb   0x04                    ; diagnostic record
+        movf    PRODL, 0, 0
+        movwf   DG_R45, 1
+        movlb   0x02
+        movff   0x02F8, 0x0401          ; DG_IDX0..2 = PIDX0..2
+        movff   0x02F9, 0x0402
+        movff   0x02FA, 0x0403
+        movff   0x02FB, 0x0404          ; DG_IDXLEN = PIDXLEN
+        ; v13: empty REC READ listing = final sweep found
+        ; nothing, so the replied fingerprint did not reappear:
+        ; resolve it. (Empty UNREAD does not resolve; the REC
+        ; READ sweep still follows.)
+        movf    PRODL, 0, 0
+        sublw   0x01
+        bnz     p13c_nores
+        btfss   PFLAGS, 0, 1            ; REC READ phase?
+        bra     p13c_nores
+        movlb   0x04
+        clrf    RFP_STATE, 1            ; resolved by non-reappearance
+        clrf    RFP_BACKLOG, 1
+        clrf    RFP_REPLIES, 1
+        movlb   0x02
+p13c_nores:
+        bcf     P11FLAGS, 0, 1
+        movf    PRODL, 0, 0
+        bz      p11c_sess
+        bsf     P11FLAGS, 0, 1          ; 045 result nonzero
+p11c_sess:
+        movf    0xBD, 0, 1              ; 0x2BD == 2?
+        sublw   0x02
+        bnz     p11c_out
+        movf    PRODL, 0, 0
+        bnz     p11c_close
+        movlw   0x01                    ; captured: session continues
+        movwf   0xBD, 1
+        bra     p11c_out
+p11c_close:
+        clrf    0xBD, 1                 ; empty: close session RAM
+p11c_out:
+        movf    PRODL, 0, 0             ; W = 045 result
+        movff   0x02FE, BSR
+        return
+
+; ---------------------------------------------------------------------------
+; patch11_idx_char: hook H2 at 0x02D5C (the call function_002
+; inside function_045's header remainder scan). Shoulders the
+; char fetch, mirrors quote counting: digits before the first
+; quote are the +CMGL index, accumulated as ASCII into
+; PIDX0..PIDX2 (max 3 digits; a 4th digit invalidates the
+; capture, which only disables deletion, never the walk).
+; Returns W = fetched char, BSR preserved. PRODL/FSR0 scratch
+; (stock loop re-sets FSR0 before use, writes PRODL before read).
+; ---------------------------------------------------------------------------
+patch11_idx_char:
+        movff   BSR, 0x02FE
+        call    F002, 0                 ; shoulder: W = char
+        movlb   0x02
+        movwf   PRODL, 0                ; stash char
+        movlw   0x22                    ; '"'
+        subwf   PRODL, 0, 0
+        bz      p11q_quote
+        movf    PMIRROR, 0, 1
+        bnz     p11q_out                ; past first quote: not index
+        movf    PIDXLEN, 0, 1
+        sublw   0xFF
+        bz      p11q_out                ; capture already invalidated
+        movf    PRODL, 0, 0
+        sublw   0x39                    ; '9'
+        bnc     p11q_out                ; char > '9'
+        movf    PRODL, 0, 0
+        sublw   0x2F                    ; '0'-1
+        bc      p11q_out                ; char < '0'
+        movf    PIDXLEN, 0, 1
+        sublw   0x03
+        bz      p11q_many               ; 4th digit: give up capture
+        movf    PIDXLEN, 0, 1           ; FSR0 = 0x2F8 + len
+        addlw   0xF8
+        movwf   FSR0L, 0
+        movlw   0x02
+        movwf   FSR0H, 0
+        movf    PRODL, 0, 0
+        movwf   INDF0, 0
+        incf    PIDXLEN, 1, 1
+        bra     p11q_out
+p11q_many:
+        movlw   0xFF
+        movwf   PIDXLEN, 1
+        bra     p11q_out
+p11q_quote:
+        incf    PMIRROR, 1, 1
+p11q_out:
+        movf    PRODL, 0, 0             ; W = char
+        movff   0x02FE, BSR
+        return
+
+; ---------------------------------------------------------------------------
+; p11_check: validate the captured index (1-3 ASCII digits).
+; Entry BSR=2. Returns Z=1 if valid. Clobbers W/FSR0.
+; ---------------------------------------------------------------------------
+p11_check:
+        movf    PIDXLEN, 0, 1
+        bz      p11k_ng
+        sublw   0x03
+        bnc     p11k_ng                 ; length > 3 (incl. 0xFF)
+        movlw   0xF8
+        movwf   FSR0L, 0
+        movlw   0x02
+        movwf   FSR0H, 0
+p11k_loop:
+        movf    INDF0, 0, 0
+        sublw   0x39
+        bnc     p11k_ng                 ; char > '9'
+        movf    INDF0, 0, 0
+        sublw   0x2F
+        bc      p11k_ng                 ; char < '0'
+        incf    FSR0L, 1, 0
+        movlw   0xF8
+        subwf   FSR0L, 0, 0            ; W = digits checked
+        subwf   PIDXLEN, 0, 1           ; W = len - checked
+        bnz     p11k_loop
+        iorlw   0x00                    ; Z=1: valid
+        return
+p11k_ng:
+        iorlw   0x01                    ; Z=0
+        return
+
+; ---------------------------------------------------------------------------
+; p11_delete: send AT+CMGD=<captured index> (1-3 digits) and
+; drain the response as function_039 does. Entry BSR=2, index
+; already valid. Command built in RAM 0x0323. W = F004 result.
+; ---------------------------------------------------------------------------
+p11_delete:
+        movlw   low str_cmgd_eq
+        movwf   0x000, 0
+        movlw   high str_cmgd_eq
+        movwf   0x001, 0
+        movlw   upper str_cmgd_eq
+        movwf   0x002, 0
+        movff   0x000, POSTINC1
+        movff   0x001, POSTINC1
+        movff   0x002, POSTINC1
+        movlw   0x23
+        movwf   POSTINC1, 0
+        movlw   0x03
+        movwf   POSTINC1, 0
+        call    F076, 0                 ; "AT+CMGD=" -> 0x0323
+        movlw   0x05
+        subwf   FSR1L, 1, 0
+        movlw   0x2B                    ; append digits at 0x032B..
+        movwf   FSR0L, 0
+        movlw   0x03
+        movwf   FSR0H, 0
+        movf    PIDX0, 0, 1
+        movwf   POSTINC0, 0
+        movf    PIDXLEN, 0, 1
+        sublw   0x01
+        bz      p11d_cr
+        movf    PIDX1, 0, 1
+        movwf   POSTINC0, 0
+        movf    PIDXLEN, 0, 1
+        sublw   0x02
+        bz      p11d_cr
+        movf    PIDX2, 0, 1
+        movwf   POSTINC0, 0
+p11d_cr:
+        movlw   0x0D
+        movwf   POSTINC0, 0
+        clrf    INDF0, 0
+        movlw   0x23
+        movwf   POSTINC1, 0
+        movlw   0x03
+        movwf   POSTINC1, 0
+        call    F061, 0                 ; send command line
+        movf    POSTDEC1, 1, 0
+        movf    POSTDEC1, 1, 0
+        movlb   0x02
+        setf    P2DB, 1                 ; drain budget 0xFF
+p11d_rd:
+        movlb   0x02
+        movf    P2DB, 0, 1
+        bz      p11d_ok
+        call    F002, 0
+        sublw   0x0D
+        bnz     p11d_rd
+p11d_ok:
+        call    F004, 0                 ; OK wait
+        return
+
+; ---------------------------------------------------------------------------
+p11_strict:
+        movff   BSR, 0x02FE
+        movlb   0x02
+        call    p11_check
+        bnz     p13s_invalid
+        call    p11_delete              ; W = F004 result
+        movlb   0x04
+        movwf   DG_CMGD, 1              ; record CMGD result
+        movlb   0x02
+        sublw   0x01
+        bnz     p11s_out
+        movlb   0x04
+        bsf     RFP_STATE, 6, 1         ; CMGD OK seen; v13: replied
+        movlb   0x02                    ; fingerprint resolves only by
+        bra     p11s_out                ; non-reappearance, not CMGD OK
+p13s_invalid:
+        movlb   0x04
+        movlw   0xFF
+        movwf   DG_CMGD, 1
+        movlb   0x02
+p11s_out:
+        movff   0x02FE, BSR
+        return
+
+; ---------------------------------------------------------------------------
+; v13 routines. Entry BSR=2 unless noted; exit BSR=2.
+; ---------------------------------------------------------------------------
+; p13_set_class: W = classification reason -> DG_CLASS.
+p13_set_class:
+        movlb   0x04
+        movwf   DG_CLASS, 1
+        movlb   0x02
+        return
+
+; p13_cur_store: CUR_* = current read fingerprint: body length
+; 0x2BB, body[0..5] (zero-filled past the body length), sender
+; length 0x2BC, sender[0..3] (zero-filled past the sender
+; length). No captured index. Entry/exit BSR=2.
+; Clobbers W/FSR0/PROD.
+p13_cur_store:
+        movlb   0x02
+        movf    P2BB, 0, 1
+        movlb   0x04
+        movwf   CUR_LEN, 1
+        movlb   0x02
+        movf    P2BC, 0, 1
+        movlb   0x04
+        movwf   CUR_SLEN, 1
+        clrf    PRODL, 0                ; body index i = 0..5
+p13cs_bloop:
+        movf    PRODL, 0, 0
+        subwf   CUR_LEN, 0, 1           ; W = CUR_LEN - i
+        bz      p13cs_bzero             ; i == length: zero-fill
+        bnc     p13cs_bzero             ; i > length: zero-fill
+        movf    PRODL, 0, 0
+        movwf   FSR0L, 0                ; source 0x0200+i
+        movlw   0x02
+        movwf   FSR0H, 0
+        movf    INDF0, 0, 0
+        movwf   PRODH, 0
+        bra     p13cs_bstore
+p13cs_bzero:
+        clrf    PRODH, 0
+p13cs_bstore:
+        movf    PRODL, 0, 0
+        addlw   0x19                    ; dest 0x0419+i (CUR_B0+i)
+        movwf   FSR0L, 0
+        movlw   0x04
+        movwf   FSR0H, 0
+        movf    PRODH, 0, 0
+        movwf   INDF0, 0
+        incf    PRODL, 1, 0
+        movf    PRODL, 0, 0
+        sublw   0x06
+        bnz     p13cs_bloop
+        clrf    PRODL, 0                ; sender index i = 0..3
+p13cs_sloop:
+        movf    PRODL, 0, 0
+        subwf   CUR_SLEN, 0, 1          ; W = CUR_SLEN - i
+        bz      p13cs_szero
+        bnc     p13cs_szero
+        movf    PRODL, 0, 0
+        addlw   0xAA                    ; source 0x02AA+i
+        movwf   FSR0L, 0
+        movlw   0x02
+        movwf   FSR0H, 0
+        movf    INDF0, 0, 0
+        movwf   PRODH, 0
+        bra     p13cs_sstore
+p13cs_szero:
+        clrf    PRODH, 0
+p13cs_sstore:
+        movf    PRODL, 0, 0
+        addlw   0x20                    ; dest 0x0420+i (CUR_S0+i)
+        movwf   FSR0L, 0
+        movlw   0x04
+        movwf   FSR0H, 0
+        movf    PRODH, 0, 0
+        movwf   INDF0, 0
+        incf    PRODL, 1, 0
+        movf    PRODL, 0, 0
+        sublw   0x04
+        bnz     p13cs_sloop
+        movlb   0x02
+        return
+
+; p13_rfp_store: RFP_* = CUR_* on reply send. A new fingerprint
+; resets state (valid, attempts 0, allowance unused), replies
+; = 1, and backlog = drain headers + CMTI count (distinct
+; messages known queued behind this one). The same fingerprint
+; (group re-send, allowed distinct message) preserves state,
+; cumulative replies, and the remaining backlog.
+; Entry/exit BSR=2. Clobbers W/FSR0/PROD.
+p13_rfp_store:
+        call    p13_rfp_match           ; Z=1: same fingerprint valid
+        bz      p13rs_copy              ; preserve state/replies/backlog
+        movlb   0x04
+        movlw   0x80
+        movwf   RFP_STATE, 1
+        movlw   0x01
+        movwf   RFP_REPLIES, 1
+        movf    DG_HDRS, 0, 1
+        addwf   DG_CMTI, 0, 1           ; W = headers + CMTI count
+        movwf   RFP_BACKLOG, 1
+p13rs_copy:
+        movlb   0x04
+        clrf    PRODL, 0                ; copy CUR 0x0418.. -> RFP 0x040A..
+p13rs_loop:
+        movf    PRODL, 0, 0
+        addlw   0x18
+        movwf   FSR0L, 0
+        movlw   0x04
+        movwf   FSR0H, 0
+        movf    INDF0, 0, 0
+        movwf   PRODH, 0
+        movf    PRODL, 0, 0
+        addlw   0x0A
+        movwf   FSR0L, 0                ; FSR0H still 0x04
+        movf    PRODH, 0, 0
+        movwf   INDF0, 0
+        incf    PRODL, 1, 0
+        movf    PRODL, 0, 0
+        sublw   0x0C                    ; 12 fingerprint bytes
+        bnz     p13rs_loop
+        movlb   0x02
+        return
+
+; p13_rfp_match: Z=1 if RFP valid and CUR_* == RFP_* (12 bytes:
+; body len + body[0..5] + sender len + sender[0..3]; no index).
+; Entry BSR=2, exit BSR=2. Clobbers W/FSR0/PROD.
+p13_rfp_match:
+        movlb   0x04
+        btfss   RFP_STATE, 7, 1
+        bra     p13m_no
+        clrf    PRODL, 0
+p13m_loop:
+        movf    PRODL, 0, 0
+        addlw   0x0A                    ; RFP byte 0x040A+i
+        movwf   FSR0L, 0
+        movlw   0x04
+        movwf   FSR0H, 0
+        movf    INDF0, 0, 0
+        movwf   PRODH, 0
+        movf    PRODL, 0, 0
+        addlw   0x18                    ; CUR byte 0x0418+i
+        movwf   FSR0L, 0                ; FSR0H still 0x04
+        movf    INDF0, 0, 0
+        subwf   PRODH, 0, 0             ; W = RFP - CUR
+        bnz     p13m_no
+        incf    PRODL, 1, 0
+        movf    PRODL, 0, 0
+        sublw   0x0C
+        bnz     p13m_loop
+        movlb   0x02
+        iorlw   0x00                    ; Z=1
+        return
+p13m_no:
+        movlb   0x02
+        iorlw   0x01                    ; Z=0
+        return
+
+; p13_esc_delete: escalation deletion of the duplicate message.
+; Attempts capped at 3 per replied fingerprint (cumulative);
+; index must be valid. CMGD OK does NOT resolve the replied
+; fingerprint in v13; only non-reappearance does.
+p13_esc_delete:
+        movlb   0x04
+        movf    RFP_STATE, 0, 1
+        andlw   0x07
+        sublw   0x03
+        bnc     p13e_out                ; attempts >= 3: bounded
+        incf    RFP_STATE, 1, 1         ; attempts++ (low bits only;
+                                        ; valid/confirmed/allowance bits
+                                        ; kept; cap check excludes carry)
+        movlb   0x02
+        call    p11_check
+        bnz     p13e_out
+        call    p11_delete              ; W = F004 result
+        movlb   0x04
+        movwf   DG_CMGD, 1
+        movlb   0x02
+        sublw   0x01
+        bnz     p13e_out
+        movlb   0x04
+        bsf     RFP_STATE, 6, 1         ; CMGD OK seen; v13: NOT resolved
+        movlb   0x02                    ; (reappearance outranks CMGD OK)
+        return
+p13e_out:
+        movlb   0x02
+        return
+
+; p13_exec_pending: if the drain captured a pending reboot,
+; synthesize body "reboot" and run the v1 reboot check (sends
+; "start reboot" to the current sender buffer, saves it, and
+; RESETs on match). Returns only if no pending reboot.
+p13_exec_pending:
+        movlb   0x04
+        movf    PEND_RB, 0, 1
+        bz      p13x_out
+        clrf    PEND_RB, 1
+        movlb   0x02
+        movlw   0x00
+        movwf   FSR0L, 0
+        movlw   0x02
+        movwf   FSR0H, 0
+        movlw   0x72                    ; 'r'
+        movwf   POSTINC0, 0
+        movlw   0x65                    ; 'e'
+        movwf   POSTINC0, 0
+        movlw   0x62                    ; 'b'
+        movwf   POSTINC0, 0
+        movlw   0x6F                    ; 'o'
+        movwf   POSTINC0, 0
+        movlw   0x6F                    ; 'o'
+        movwf   POSTINC0, 0
+        movlw   0x74                    ; 't'
+        movwf   POSTINC0, 0
+        clrf    INDF0, 0
+        call    PREBOOT, 0              ; RESETs on match
+p13x_out:
+        movlb   0x02
+        return
+
+; ---------------------------------------------------------------------------
+; patch13_f056_entry: hook at 0x4E40 (F056 entry, the confluence
+; of all SMS send paths; replaces movff FSR2L,POSTINC1, which
+; is shouldered first). Appends to the reply body at 0x0200:
+;   GAIN report (len <= 0x70):
+;     "\nDG r=<045> i=<index|-> c=<prev CMGD> h=<drain headers>
+;      k=<class> d=<dup> p=<pending> q=<backlog> n=<replies> V13"
+;   any other body, or GAIN over the DG cap: " DG! V13"
+;     (self-report mark: hook reached, DG condition missed)
+; Idempotent: a body already ending " V13" is left unchanged
+; (0x39BC may call F056 twice on the same body). Empty bodies
+; and bodies over 0xA1 chars (no room before the sender buffer
+; at 0x02AA) are left unchanged. BSR and W preserved (saved in
+; bank 4, not PBSR, because the reboot-send wrapper holds its
+; BSR save in PBSR across its F056 call). FSR0/TBLPTR/PROD are
+; clobbered; F056 itself clobbers them before any use.
+; ---------------------------------------------------------------------------
+patch13_f056_entry:
+        movff   BSR, 0x0425             ; DG_BSR (full address)
+        movlb   0x04
+        movwf   DG_W, 1                 ; save W
+        movff   FSR2L, POSTINC1         ; shoulder F056 frame push
+        movlw   0x00                    ; scan body length (cap 0xAA:
+        movwf   FSR0L, 0                ; sender buffer starts 0x02AA)
+        movlw   0x02
+        movwf   FSR0H, 0
+        clrf    DG_LEN, 1
+p13p_scan:
+        movf    INDF0, 0, 0
+        bz      p13p_found              ; NUL: DG_LEN = body length
+        incf    FSR0L, 1, 0
+        incf    DG_LEN, 1, 1
+        movf    DG_LEN, 0, 1
+        sublw   0xAA
+        bnz     p13p_scan
+        bra     p13p_out                ; no NUL in buffer: leave alone
+p13p_found:
+        movf    DG_LEN, 0, 1
+        bz      p13p_out                ; empty body: leave alone
+        sublw   0x03
+        bc      p13p_gain               ; length <= 3: no suffix check
+        movf    DG_LEN, 0, 1            ; suffix check " V13" at
+        addlw   0xFC                    ; body[len-4 .. len-1]
+        movwf   FSR0L, 0
+        movlw   0x02
+        movwf   FSR0H, 0
+        movf    POSTINC0, 0, 0
+        sublw   0x20                    ; ' '
+        bnz     p13p_gain
+        movf    POSTINC0, 0, 0
+        sublw   0x56                    ; 'V'
+        bnz     p13p_gain
+        movf    POSTINC0, 0, 0
+        sublw   0x31                    ; '1'
+        bnz     p13p_gain
+        movf    INDF0, 0, 0
+        sublw   0x33                    ; '3'
+        bz      p13p_out                ; already marked: idempotent
+p13p_gain:
+        movf    DG_LEN, 0, 1
+        sublw   0x03
+        bc      p13p_bang               ; length <= 3: not GAIN
+        movlw   0x00                    ; body must start "GAIN"
+        movwf   FSR0L, 0
+        movlw   0x02
+        movwf   FSR0H, 0
+        movf    POSTINC0, 0, 0
+        sublw   0x47                    ; 'G'
+        bnz     p13p_bang
+        movf    POSTINC0, 0, 0
+        sublw   0x41                    ; 'A'
+        bnz     p13p_bang
+        movf    POSTINC0, 0, 0
+        sublw   0x49                    ; 'I'
+        bnz     p13p_bang
+        movf    INDF0, 0, 0
+        sublw   0x4E                    ; 'N'
+        bnz     p13p_bang
+        movf    DG_LEN, 0, 1
+        sublw   0x70                    ; DG append cap (room to 0x02AA)
+        bnc     p13p_bang               ; length > 0x70: self-report
+        movf    DG_LEN, 0, 1            ; FSR0 = NUL position
+        movwf   FSR0L, 0
+        movlw   0x02
+        movwf   FSR0H, 0
+        bra     p13p_append
+p13p_bang:
+        movf    DG_LEN, 0, 1
+        sublw   0xA1                    ; " DG! V13" (8) + NUL must fit
+        bnc     p13p_out                ; length > 0xA1: leave alone
+        movf    DG_LEN, 0, 1            ; FSR0 = NUL position
+        movwf   FSR0L, 0
+        movlw   0x02
+        movwf   FSR0H, 0
+        movlw   low str_dg_bang
+        movwf   TBLPTRL, 0
+        movlw   high str_dg_bang
+        movwf   TBLPTRH, 0
+        movlw   upper str_dg_bang
+        movwf   TBLPTRU, 0
+        call    p13_app_str
+        clrf    INDF0, 0                ; NUL terminate
+p13p_out:
+        movlb   0x04
+        movf    DG_W, 0, 1              ; restore W
+        movff   0x0425, BSR             ; restore BSR
+        return
+p13p_append:
+        movlw   low str_dg_r
+        movwf   TBLPTRL, 0
+        movlw   high str_dg_r
+        movwf   TBLPTRH, 0
+        movlw   upper str_dg_r
+        movwf   TBLPTRU, 0
+        call    p13_app_str
+        movlb   0x04
+        movf    DG_R45, 0, 1
+        movlb   0x02
+        call    p13_app_hex
+        movlw   low str_dg_i
+        movwf   TBLPTRL, 0
+        movlw   high str_dg_i
+        movwf   TBLPTRH, 0
+        movlw   upper str_dg_i
+        movwf   TBLPTRU, 0
+        call    p13_app_str
+        movlb   0x04
+        movf    DG_IDXLEN, 0, 1
+        movlb   0x02
+        bz      p13p_noidx
+        sublw   0x03
+        bnc     p13p_noidx              ; length > 3 (incl. 0xFF)
+        movlb   0x04
+        movf    DG_IDX0, 0, 1
+        movlb   0x02
+        movwf   POSTINC0, 0
+        movlb   0x04
+        movf    DG_IDXLEN, 0, 1
+        movlb   0x02
+        sublw   0x01
+        bz      p13p_idxdone
+        movlb   0x04
+        movf    DG_IDX1, 0, 1
+        movlb   0x02
+        movwf   POSTINC0, 0
+        movlb   0x04
+        movf    DG_IDXLEN, 0, 1
+        movlb   0x02
+        sublw   0x02
+        bz      p13p_idxdone
+        movlb   0x04
+        movf    DG_IDX2, 0, 1
+        movlb   0x02
+        movwf   POSTINC0, 0
+        bra     p13p_idxdone
+p13p_noidx:
+        movlw   0x2D                    ; '-'
+        movwf   POSTINC0, 0
+p13p_idxdone:
+        movlw   low str_dg_c
+        movwf   TBLPTRL, 0
+        movlw   high str_dg_c
+        movwf   TBLPTRH, 0
+        movlw   upper str_dg_c
+        movwf   TBLPTRU, 0
+        call    p13_app_str
+        movlb   0x04
+        movf    DG_CMGD, 0, 1
+        movlb   0x02
+        call    p13_app_hex
+        movlw   low str_dg_h
+        movwf   TBLPTRL, 0
+        movlw   high str_dg_h
+        movwf   TBLPTRH, 0
+        movlw   upper str_dg_h
+        movwf   TBLPTRU, 0
+        call    p13_app_str
+        movlb   0x04
+        swapf   DG_HDRS, 0, 1
+        movlb   0x02
+        call    p13_app_hex
+        movlb   0x04
+        movf    DG_HDRS, 0, 1
+        movlb   0x02
+        call    p13_app_hex
+        movlw   low str_dg_k
+        movwf   TBLPTRL, 0
+        movlw   high str_dg_k
+        movwf   TBLPTRH, 0
+        movlw   upper str_dg_k
+        movwf   TBLPTRU, 0
+        call    p13_app_str
+        movlb   0x04
+        movf    DG_CLASS, 0, 1
+        movlb   0x02
+        call    p13_app_hex
+        movlw   low str_dg_d
+        movwf   TBLPTRL, 0
+        movlw   high str_dg_d
+        movwf   TBLPTRH, 0
+        movlw   upper str_dg_d
+        movwf   TBLPTRU, 0
+        call    p13_app_str
+        movlb   0x04
+        movf    DG_DUP, 0, 1
+        movlb   0x02
+        call    p13_app_hex
+        movlw   low str_dg_p
+        movwf   TBLPTRL, 0
+        movlw   high str_dg_p
+        movwf   TBLPTRH, 0
+        movlw   upper str_dg_p
+        movwf   TBLPTRU, 0
+        call    p13_app_str
+        movlb   0x04
+        movf    PEND_RB, 0, 1
+        movlb   0x02
+        call    p13_app_hex
+        movlw   low str_dg_q
+        movwf   TBLPTRL, 0
+        movlw   high str_dg_q
+        movwf   TBLPTRH, 0
+        movlw   upper str_dg_q
+        movwf   TBLPTRU, 0
+        call    p13_app_str
+        movlb   0x04
+        movf    RFP_BACKLOG, 0, 1
+        movlb   0x02
+        call    p13_app_hex
+        movlw   low str_dg_n
+        movwf   TBLPTRL, 0
+        movlw   high str_dg_n
+        movwf   TBLPTRH, 0
+        movlw   upper str_dg_n
+        movwf   TBLPTRU, 0
+        call    p13_app_str
+        movlb   0x04
+        movf    RFP_REPLIES, 0, 1
+        movlb   0x02
+        call    p13_app_hex
+        movlw   low str_v13
+        movwf   TBLPTRL, 0
+        movlw   high str_v13
+        movwf   TBLPTRH, 0
+        movlw   upper str_v13
+        movwf   TBLPTRU, 0
+        call    p13_app_str
+        clrf    INDF0, 0                ; NUL terminate
+        bra     p13p_out
+
+; p13_app_str: append NUL-terminated ROM string at TBLPTR to
+; [FSR0+]. Clobbers W/TABLAT/TBLPTR.
+p13_app_str:
+        tblrd*+
+        movf    TABLAT, 0, 0
+        bz      p13as_out
+        movwf   POSTINC0, 0
+        bra     p13_app_str
+p13as_out:
+        return
+
+; p13_app_hex: append low nibble of W as a hex digit to [FSR0+].
+p13_app_hex:
+        andlw   0x0F
+        movwf   PRODH, 0                ; nibble
+        sublw   0x09
+        bc      p13ah_digit             ; nibble <= 9
+        movf    PRODH, 0, 0
+        addlw   0x37                    ; 'A' - 10
+        bra     p13ah_out
+p13ah_digit:
+        movf    PRODH, 0, 0
+        addlw   0x30                    ; '0'
+p13ah_out:
+        movwf   POSTINC0, 0
+        return
+str_cmgl:   db  "+CMGL"
+str_cmti:   db  "+CMTI"
+str_cmgs:   db  "+CMGS"
+str_error:  db  "ERROR"
+str_cme:    db  "+CME"
+str_cms:    db  "+CMS"
+str_ring:   db  "RING"
+str_nocarrier: db "NO CARRIER"
+str_busy:   db  "BUSY"
+str_noanswer: db "NO ANSWER"
+str_connect: db "CONNECT"
+str_cmgl_read: db "AT+CMGL=\"REC READ\"\r", 0
+str_cmgd_eq: db "AT+CMGD=", 0
+str_reboot: db "reboot"
+str_dg_r:   db "\nDG r=", 0
+str_dg_i:   db " i=", 0
+str_dg_c:   db " c=", 0
+str_dg_h:   db " h=", 0
+str_dg_k:   db " k=", 0
+str_dg_d:   db " d=", 0
+str_dg_p:   db " p=", 0
+str_dg_q:   db " q=", 0
+str_dg_n:   db " n=", 0
+str_v13:    db " V13", 0
+str_dg_bang: db " DG! V13", 0
+
+        end
