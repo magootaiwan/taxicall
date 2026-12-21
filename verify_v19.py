@@ -1,0 +1,1757 @@
+"""Verification suite for TaxiCall G3 v19 hex (see v19-report.md).
+
+v19 is v18 with CNMI switched from mt=2 direct delivery
+(AT+CNMI=1,2,0,0,0) to mode=0/mt=1 store-only
+(AT+CNMI=0,1,0,0,0, expectation +CNMI: 0,1, query unchanged)
+and the CMGL poll period shortened from 2532 ticks (~60 s)
+to 633 ticks (~15 s) at all three reload sites (consumer
+tail, boot init, poll arm reload), making polling the main
+reception route. Marker becomes V19. The mt=2 +CMT capture
+points and per-window counters are retained unchanged as
+diagnostics. Total v19-v18 diff must be exactly 13 bytes
+(4 CNMI digits + 6 poll immediates + 3 marker bytes), no
+bytes added or removed, block range unchanged.
+
+Structural checks (checksums, tail identity, excluded halts,
+exact 13-byte diff scope vs v18, CNMI string/reference
+enumeration proving set and expectation agree on 0,1 so
+re-verification cannot revert, hook targets, plan-A guards,
+F056 dominance, strings, source gates, RAM scan to 0x04FF,
+gpdasm branch audit) PLUS the full v18 fixture set carried
+over unchanged in structure: body-transform fixtures on the
+actual patch19_f056_entry bytes (DG a/g/l/m/w, V19 marker,
+idempotence, 0x59 DG cap boundary); mechanism fixtures;
+poll fixtures on patch19_tick/poll bytes asserting the
+633-tick reload, plus boot-init and consumer-tail fixtures
+asserting 633 at the other two reload sites; arrival-phase
+fixtures executing stock code from the actual arrival point
+(no pre-placed header buffer): CMGS completion collection
+from 0x4EE2, F056 prompt wait from 0x4E7C, stock CLVL/MIC
+getters, stock 045 from 0x2C66, patch19_urc with real stock
+F005, p16_ok_wait, drain, queue activation, session
+preservation, MT deletion bypass, listing DG l= updates;
+window-counter fixtures incl. F003 scan and boot clearing.
+F002 is a stream stub; F003 is a residue-counting stub
+except in the dedicated F003 fixtures; F012 blink is a noop.
+"""
+import hashlib
+import re
+
+BASE = '/home/hatch/workspace/pic-analysis/'
+ORIG = '/home/hatch/workspace/user/files/TaxiCallG3-18F8722-230719-1.hex'
+V18 = BASE + 'TaxiCallG3-18F8722-230719-1-reboot-v18.hex'
+V19 = BASE + 'TaxiCallG3-18F8722-230719-1-reboot-v19.hex'
+PATCH19_LST = BASE + 'patch19.lst'
+DIS19 = BASE + 'TaxiCallG3-v19.dis'
+DIS_ORIG = BASE + 'TaxiCallG3.dis'
+PROG_END = 0x5932
+PATCH_BASE = 0x64B0
+V18_BLOCK_END = 0x7CD3
+
+
+def parse(path):
+    mem, tail, base = {}, [], 0
+    in_tail = False
+    nrec = 0
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            data = bytes.fromhex(line[1:])
+            assert sum(data) % 256 == 0, f'checksum FAIL {path}: {line}'
+            nrec += 1
+            n, addr, typ = data[0], (data[1] << 8) | data[2], data[3]
+            payload = data[4:4 + n]
+            if typ == 0x04:
+                base = ((payload[0] << 8) | payload[1]) << 16
+                in_tail = True
+            elif typ == 0x00:
+                for i, b in enumerate(payload):
+                    mem[base + addr + i] = b
+            if in_tail:
+                tail.append(line)
+    return mem, tail, nrec
+
+
+def read_symbols(lst_path):
+    syms = {}
+    with open(lst_path) as f:
+        for line in f:
+            m = re.match(r'^(\w+) +ADDRESS +([0-9A-Fa-f]+)', line)
+            if m:
+                syms[m.group(1)] = int(m.group(2), 16)
+    return syms
+
+
+def call_target(mem, addr):
+    w1 = mem[addr] | (mem[addr + 1] << 8)
+    w2 = mem[addr + 2] | (mem[addr + 3] << 8)
+    assert (w1 & 0xFF00) == 0xEC00 and (w2 & 0xF000) == 0xF000, \
+        f'not a CALL at {addr:#x}: {w1:04x} {w2:04x}'
+    return ((w1 & 0xFF) | ((w2 & 0xFFF) << 8)) << 1
+
+
+orig, orig_tail, _ = parse(ORIG)
+v18, v18_tail, _ = parse(V18)
+v19, v19_tail, nrec = parse(V19)
+sym = read_symbols(PATCH19_LST)
+print(f'1. checksums: all {nrec} v19 records valid (parse asserts each)')
+assert hashlib.md5(open(V18, 'rb').read()).hexdigest() == \
+    '644c8998271ab773bfe790a72282200c', 'v18 comparison hex MD5 mismatch'
+print('   v18 comparison hex MD5 anchored: '
+      '644c8998271ab773bfe790a72282200c')
+
+assert v19_tail == orig_tail == v18_tail, 'tail differs'
+print(f'2. tail (IDLOC/CONFIG/EEPROM/EOF): {len(v19_tail)} records '
+      'byte-identical to original')
+
+for a in (0x1C22, 0x1DB2):
+    got = bytes(v19[a + i] for i in range(2))
+    assert got == b'\xff\xd7', f'halt at {a:#x} changed: {got.hex()}'
+print('3. excluded halts 0x1C22/0x1DB2: FF D7 intact')
+
+added = sorted(a for a in v19 if a not in v18)
+removed = sorted(a for a in v18 if a not in v19)
+block = sorted(a for a in v19 if PATCH_BASE <= a < 0x8000)
+assert block == list(range(PATCH_BASE, block[-1] + 1)), \
+    'patch19 block not contiguous'
+assert not removed, f'v19 removed bytes vs v18: {removed[:8]}'
+assert all(a > V18_BLOCK_END for a in added), \
+    f'v19 added bytes inside v18 block: {[hex(a) for a in added[:8]]}'
+assert added == list(range(V18_BLOCK_END + 1, block[-1] + 1)), \
+    'v19 block extension is not contiguous'
+prog_added = [a for a in added if a < PROG_END]
+prog_removed = [a for a in removed if a < PROG_END]
+assert not prog_added and not prog_removed, \
+    'program-area defined set changed'
+p_end = block[-1]
+print(f'4. patch19 block: {PATCH_BASE:#06x}-{p_end:#06x} ({len(block)} bytes, '
+      f'contiguous; v18 block ended {V18_BLOCK_END:#06x}, '
+      f'{len(added)} extension bytes, none removed)')
+
+# 5. Diff audit vs v18: exactly 13 bytes may change: the 4
+# CNMI digits in the program area and 9 patch-block bytes
+# (6 poll immediates 2532->633 ticks at the 3 reload sites
+# 0x6CF4/0x6CF8 consumer tail, 0x6E10/0x6E14 boot init,
+# 0x75FE/0x7602 poll arm reload, plus 3 marker bytes
+# 0x7306 idempotent '9', 0x7CB9 " V19", 0x7CC3 " DG! V19").
+# Hook bytes must be identical (all patch19 symbols sit at
+# the patch18 addresses; asserted again in section 6).
+changed_prog = sorted(a for a in range(PROG_END)
+                      if v18.get(a) != v19.get(a))
+assert changed_prog == [0x51A5, 0x51A7, 0x51B7, 0x51B9], \
+    'v19-v18 program changes are not exactly the CNMI digits: ' \
+    + ' '.join(hex(a) for a in changed_prog)
+changed_block = [a for a in range(PATCH_BASE, V18_BLOCK_END + 1)
+                 if v18.get(a) != v19.get(a)]
+assert changed_block == [0x6CF4, 0x6CF8, 0x6E10, 0x6E14, 0x7306,
+                         0x75FE, 0x7602, 0x7CB9, 0x7CC3], \
+    'v19-v18 block changes unexpected: ' \
+    + ' '.join(hex(a) for a in changed_block)
+assert not added and not removed, 'v19 added/removed bytes vs v18'
+print(f'5. v19-v18 diff: exactly {len(changed_prog) + len(changed_block)} '
+      f'bytes ({len(changed_prog)} CNMI digits 0x51A5/0x51A7/0x51B7/'
+      f'0x51B9, {len(changed_block)} block bytes: 6 poll immediates '
+      f'+ 3 marker), none added/removed, hooks byte-identical')
+
+# 5b. CNMI sites: enumerate every CNMI string in the image and
+# every movlw-pair reference to the three string addresses, and
+# prove set command / re-verification expectation / query agree
+# on mode=0/mt=1 (so re-verification cannot revert it).
+def rom_str(mem, addr):
+    out = bytearray()
+    while mem[addr] != 0:
+        out.append(mem[addr])
+        addr += 1
+    return bytes(out)
+
+img_all = bytes(v19.get(a, 0xFF) for a in range(0x8000))
+cnmi_hits = [m.start() for m in re.finditer(b'CNMI', img_all)]
+assert cnmi_hits == [0x51A0, 0x51B1, 0x51BE], \
+    f'CNMI string sites {[hex(a) for a in cnmi_hits]}'
+assert rom_str(v19, 0x519D) == b'AT+CNMI=0,1,0,0,0\r', 'CNMI set string'
+assert rom_str(v19, 0x51B0) == b'+CNMI: 0,1', 'CNMI expectation string'
+assert rom_str(v19, 0x51BB) == b'AT+CNMI?\r', 'CNMI query string'
+assert b'AT+CNMI=1,2' not in img_all and b'+CNMI: 1,2' not in img_all, \
+    'stale mt=2 CNMI string remains'
+assert b'AT+CNMI=2' not in img_all and b'+CNMI: 2' not in img_all, \
+    'stale mode=2 CNMI string remains'
+assert b'AT+CNMI=1,1' not in img_all and b'+CNMI: 1,1' not in img_all, \
+    'stale stock CNMI string remains'
+assert rom_str(v18, 0x519D) == b'AT+CNMI=1,2,0,0,0\r'
+assert rom_str(v18, 0x51B0) == b'+CNMI: 1,2'
+assert rom_str(orig, 0x519D) == b'AT+CNMI=1,1,0,0,0\r'
+assert rom_str(orig, 0x51B0) == b'+CNMI: 1,1'
+print('5b. CNMI strings enumerated: set AT+CNMI=0,1,0,0,0 @0x519D, '
+      'expectation +CNMI: 0,1 @0x51B0, query AT+CNMI? @0x51BB; '
+      'no mt=2/mode=2/stock string remains (v18 was 1,2)')
+
+def movlw_refs(mem, target):
+    lo, hi = target & 0xFF, target >> 8
+    hits = []
+    for a in range(0, PROG_END, 2):
+        w = mem.get(a, 0) | (mem.get(a + 1, 0) << 8)
+        if w == 0x0E00 | lo:
+            for b in range(a, a + 16, 2):
+                w2 = mem.get(b, 0) | (mem.get(b + 1, 0) << 8)
+                if w2 == 0x0E00 | hi:
+                    hits.append(a)
+                    break
+    return hits
+
+# 0x2C30 in fn 0x2C1E (send set command: init + re-apply),
+# 0x2BCC in fn 0x2B34 (compare expectation after AT+CNMI?),
+# 0x2B4E in fn 0x2B34 (send query). No other reference sites.
+assert movlw_refs(v19, 0x519D) == [0x2C30], movlw_refs(v19, 0x519D)
+assert movlw_refs(v19, 0x51B0) == [0x2BCC], movlw_refs(v19, 0x51B0)
+assert movlw_refs(v19, 0x51BB) == [0x2B4E], movlw_refs(v19, 0x51BB)
+print('   CNMI reference sites enumerated: set @0x2C30 (fn 0x2C1E), '
+      'expectation @0x2BCC + query @0x2B4E (fn 0x2B34); '
+      'set and expectation both 0,1, re-verification cannot revert')
+
+for name, lo, hi in (('v1', 0x6000, 0x6186), ('v2', 0x6200, 0x62E4),
+                     ('v4', 0x6300, 0x649C), ('v5', 0x64A0, 0x64AA)):
+    d = [a for a in range(lo, hi) if v18.get(a) != v19.get(a)]
+    if name == 'v1':
+        assert not d, f'v1 block changed: {d[:8]}'
+        print('   v1 block: byte-identical to v18')
+    else:
+        assert not d, f'{name} block changed: {d[:8]}'
+        print(f'   {name} block: byte-identical to v18')
+
+for a in (0x4366, 0x48C2, 0x149A, 0x08BC, 0x1F22):
+    assert bytes(v19[a + i] for i in range(4)) == \
+        bytes(v18[a + i] for i in range(4)), f'unchanged hook {a:#x} differs'
+print('   unchanged hooks (v1 x2, v2 x2, H6): byte-identical to v18')
+
+hook_targets = {
+    0x2C7E: 'patch6_045_pre', 0x48A0: 'patch6_046_wrap',
+    0x434C: 'patch6_046_wrap', 0x28B2: 'patch6_055_wrap',
+    0x1D8C: 'patch6_boot_init', 0x1C26: 'patch6_clvl_wrap',
+    0x340C: 'patch6_clvl_wrap', 0x39CC: 'patch6_clvl_wrap',
+    0x4FA8: 'patch6_cmgs_ok', 0x6078: 'patch6_reboot_send',
+    0x6156: 'patch6_reboot_send', 0x4EA0: 'patch6_g1_esc',
+    0x1460: 'patch6_g3', 0x28C6: 'patch8_ctail',
+    0x4FCE: 'patch8_cmgd', 0x4FB2: 'patch8_f056_fix',
+    0x2D5C: 'patch11_idx_char', 0x47AC: 'patch11_spin',
+    0x487E: 'patch11_045call', 0x4E40: 'patch19_f056_entry',
+    0x010E: 'patch19_tick', 0x1EF8: 'patch19_poll',
+    0x2380: 'patch19_urc', 0x24CE: 'patch19_urc',
+    0x2572: 'patch19_urc', 0x26BA: 'patch19_urc',
+    0x275A: 'patch19_urc', 0x2830: 'patch19_urc',
+    # new v19 window hooks:
+    0x0D94: 'patch19_rd_getter', 0x0DAE: 'patch19_rd_getter',
+    0x0F20: 'patch19_rd_getter', 0x0F36: 'patch19_rd_getter',
+    0x4E86: 'patch19_rd_prompt',
+    0x2C90: 'patch19_rd_045', 0x2CAA: 'patch19_rd_045',
+    0x0262: 'patch19_f003_scan',
+}
+for addr, name in sorted(hook_targets.items()):
+    tgt = call_target(v19, addr)
+    assert tgt == sym[name], \
+        f'hook {addr:#x} -> {tgt:#x}, expected {name} {sym[name]:#x}'
+print(f'6. hook targets: all {len(hook_targets)} CALLs decode to '
+      'patch19 symbols (incl. F056 entry 0x4E40, tick 0x010E, poll 0x1EF8, '
+      'six URC capture sites, eight window hooks; all at v18 addresses)')
+assert call_target(v19, 0x4DE0) == 0x0262, '0x4DE0 is not stock call F003'
+assert bytes(v19[0x4DE0 + i] for i in range(4)) == \
+    bytes(orig[0x4DE0 + i] for i in range(4)), '0x4DE0 differs from stock'
+print('   presend hook removed: 0x4DE0 restored to stock call F003')
+stock = bytes(orig[0x2C86 + i] for i in range(8))
+got = bytes(v19[0x2C86 + i] for i in range(8))
+assert got == stock, f'stock 045 not restored: {got.hex()} vs {stock.hex()}'
+print('   stock 045 stream capture restored at 0x2C86-0x2C8D')
+assert bytes(orig[0x010E + i] for i in range(4)) == bytes.fromhex('d751d811')
+assert bytes(orig[0x1EF8 + i] for i in range(4)) == bytes.fromhex('b851b911')
+print('   poll hook sites held stock pairs: 0x010E movf/iorwf 0x2D7/8, '
+      '0x1EF8 movf/iorwf 0x2B8/9')
+for a in (0x2380, 0x24CE, 0x2572, 0x26BA, 0x275A, 0x2830):
+    assert call_target(orig, a) == 0x035E, f'URC site {a:#x} was not stock call F005'
+print('   URC hook sites held stock call F005 (0x035E) in the original')
+for a in (0x0D94, 0x0DAE, 0x0F20, 0x0F36, 0x4E86, 0x2C90, 0x2CAA):
+    assert call_target(orig, a) == 0x0222, \
+        f'window site {a:#x} was not stock call F002'
+    assert call_target(v18, a) == call_target(v19, a), \
+        f'window site {a:#x} hook changed vs v18'
+print('   window F002 sites held stock call F002 (0x0222) in the '
+      'original (hook unchanged from v18): getter 0x0D94/0x0DAE/0x0F20/0x0F36, '
+      'prompt 0x4E86, 045 0x2C90/0x2CAA')
+assert bytes(orig[0x0262 + i] for i in range(4)) == \
+    bytes.fromhex('d9cfe6ff'), 'F003 entry was not movff FSR2L,POSTINC1'
+assert bytes(v18[0x0262 + i] for i in range(4)) == \
+    bytes(v19[0x0262 + i] for i in range(4)), \
+    'F003 entry hook changed vs v18'
+print('   F003 entry 0x0262 held stock movff FSR2L,POSTINC1 '
+      '(shouldered by patch19_f003_scan)')
+
+
+def bra_tgt(addr):
+    w = v19[addr] | (v19[addr + 1] << 8)
+    assert (w & 0xF800) == 0xD000, f'not BRA at {addr:#x}: {w:04x}'
+    off = (w & 0x7FF) - 0x800 if (w & 0x400) else (w & 0x7FF)
+    return addr + 2 + off * 2
+
+
+assert bra_tgt(0x47B0) == 0x486A, 'H12 bra target'
+assert bra_tgt(0x4FB6) == 0x4EE2, 'H11 bra target'
+# Collect-loop continuation: stock bra 0x4EFE at 0x4FBA.
+# The v8 H11 footprint overwrote it with NOPs, so collection
+# (bnc 0x4F34 / bz 0x4F0C -> 0x4FBA) fell through to the
+# completion exit 0x4FBC after the first collected char and
+# patch8_f056_fix was unreachable regardless of alignment.
+assert bra_tgt(0x4FBA) == 0x4EFE, \
+    'H11 collect-loop bra at 0x4FBA not restored to stock bra 0x4EFE; ' \
+    'F056 collection exits after one char, fix unreachable'
+assert bytes(v19[0x4FB8 + i] for i in range(2)) == b'\x00\x00'
+print('   H12 bra -> 0x486A, H11 bra -> 0x4EE2, collect-loop '
+      'bra 0x4FBA -> 0x4EFE (stock) confirmed')
+assert bytes(v19[0x1464 + i] for i in range(6)) == \
+    bytes(v18[0x1464 + i] for i in range(6))
+print('   H10 bra+NOP tail: byte-identical to v18')
+
+guard_labels = ['p6dp_out', 'p6dc_notcmti', 'p6dc_notcmgl', 'p6dc_cme',
+                'p6dc_other', 'p6rc_short', 'p6rc_cont']
+lst_lines = open(PATCH19_LST).read().splitlines()
+found = []
+for line in lst_lines:
+    for lab in guard_labels:
+        if re.search(r'\bbc\s+' + lab + r'\b', line):
+            m = re.match(r'\s*([0-9A-Fa-f]{4,6})\s+([0-9A-Fa-f]{4})\s', line)
+            assert m, f'cannot parse listing line: {line}'
+            addr = int(m.group(1), 16)
+            word = v19[addr] | (v19[addr + 1] << 8)
+            assert (word & 0xFF00) == 0xE200, \
+                f'guard to {lab} at {addr:#x} is {word:04x}, not BC'
+            found.append((lab, addr))
+assert len(found) == 7, f'expected 7 BC guards, found {found}'
+for lab, addr in found:
+    print(f'7. plan A guard bc -> {lab} at {addr:#06x}: BC confirmed')
+bnc_left = [ln for ln in lst_lines
+            if re.search(r'\bbnc\s+(p6dp_out|p6dc_|p6rc_)', ln)]
+assert not bnc_left, f'inverted guards remain: {bnc_left}'
+print('   no inverted BNC guards remain at the 7 sites')
+
+dis_lines = open(DIS19).read().splitlines()
+call_re = re.compile(r'^([0-9a-f]{6}):\s+[0-9a-f]{4}\s+(call|rcall)\s+'
+                     r'0x([0-9a-f]+)')
+f056_sites = sorted(int(m.group(1), 16) for ln in dis_lines
+                    for m in [call_re.match(ln)]
+                    if m and int(m.group(3), 16) == 0x4E40)
+stock_f056 = [a for a in f056_sites if a < PATCH_BASE]
+block_f056 = [a for a in f056_sites if a >= PATCH_BASE]
+assert stock_f056 == [0x41BC, 0x41D6, 0x472A, 0x4DE4], \
+    f'stock F056 call sites {[hex(a) for a in stock_f056]}'
+assert len(block_f056) == 1, \
+    f'patch-block F056 call sites {[hex(a) for a in block_f056]}'
+assert call_target(v19, 0x4E40) == sym['patch19_f056_entry']
+print('8. dominance: F056 call sites enumerated from disassembly: '
+      + ', '.join(f'{a:#06x}' for a in f056_sites))
+print('   append hook is at the F056 entry 0x4E40 itself, so every '
+      'call site above passes through it before any send')
+routes = [
+    ('rdmem GAIN report (0x39BC group send)', 0x41BC),
+    ('rdmem/woffw GAIN report (0x39BC final send)', 0x41D6),
+    ('system A registration reply', 0x472A),
+    ('frame[2]==1 reply (echo / Write mode is OFF)', 0x4DE4),
+    ('reboot start/completed (patch reboot-send wrapper)',
+     block_f056[0]),
+]
+for name, site in routes:
+    assert site in f056_sites, f'route {name} site {site:#x} not enumerated'
+    print(f'   route {name}: call at {site:#06x} -> 0x4E40 hook')
+s52_sites = sorted(int(m.group(1), 16) for ln in dis_lines
+                   for m in [call_re.match(ln)]
+                   if m and int(m.group(3), 16) == 0x52A4)
+stock_52 = [a for a in s52_sites if a < 0x6000]
+assert stock_52 == [0x0C9A, 0x0CD2, 0x0ECA, 0x10B4, 0x22D0,
+                    0x2746, 0x4E64, 0x4EC0], \
+    f'stock 0x52A4 call sites {[hex(a) for a in stock_52]}'
+print('   0x52A4 (send RAM string) callers enumerated: '
+      + ', '.join(f'{a:#06x}' for a in s52_sites))
+print('   body-buffer (0x0200) send is 0x4EC0 inside F056, after the '
+      'entry hook; other callers send AT strings / sender number')
+
+img = bytes(v19.get(a, 0xFF) for a in range(PATCH_BASE, p_end + 1))
+assert b'AT+CMGR=' not in img, 'CMGR string present'
+assert b'CMGL="ALL"' not in img, 'CMGL ALL string present'
+assert b'AT+CMGL="REC READ"' in img, 'REC READ string missing'
+assert b'AT+CMGD=' in img, 'CMGD string missing'
+assert b'DG r=' in img and b' t=' in img and b' a=' in img \
+    and b' g=' in img and b' l=' in img and b' m=' in img \
+    and b' w=' in img \
+    and b'+CMT:' in img and b' DG! V19' in img \
+    and b' V19' in img and b' V18' not in img, \
+    'diagnostic/marker strings missing'
+assert bytes(v19[sym['str_cmt_bare'] + i] for i in range(4)) == b'CMT:', \
+    'bare CMT: comparison string missing'
+assert bytes(v19[sym['str_cmt'] + i] for i in range(5)) == b'+CMT:'
+assert bytes(v19[sym['str_cmt4'] + i] for i in range(4)) == b'+CMT'
+assert bytes(v19[sym['str_dg_w'] + i] for i in range(3)) == b' w='
+print('9. strings: CMGR/ALL absent, REC READ + CMGD + DG/t=/a=/g=/l=/m=/w= '
+      '+ +CMT: + bare CMT: + DG!/V19 present, V18 absent')
+
+asm = open(BASE + 'patch19.asm').read()
+assert asm.count('LF: hook/walk end silently') == 1, \
+    'neutralization sites != 1'
+assert 'patch19_f056_entry:' in asm and 'DG! V19' in asm
+assert 'patch18_' not in asm and 'V18' not in asm
+assert '"CMT:"' in asm, 'bare CMT: comparison missing in source'
+assert 'str_dg_w' in asm and ' w=' in asm
+assert '0x59' in asm, 'DG append cap 0x59 missing in source'
+assert 'patch12_presend' not in asm and 'presend:' not in asm
+assert 'RFP_IDX' not in asm and 'CUR_IDX' not in asm, \
+    'index still in replied fingerprint'
+assert 'resolved by non-reappearance' in asm
+assert 'reappearance outranks CMGD OK' in asm
+assert 'cumulative' in asm and 'RFP_BACKLOG' in asm
+assert 'p13_reboot_chk' in asm
+assert asm.count('call    p13_reboot_chk') == 3, \
+    'drain reboot capture sites != 3 (body/header/partial)'
+assert 'patch8_scan:' not in asm
+assert 'reload (v8 double-apply fix)' in asm
+for token in ('p11w_blank', 'p11wrap_sentnd', 'patch11_spin',
+              'patch11_045call', 'patch11_idx_char', 'p11_check',
+              'p11_delete', 'p11_strict', 'p13_cur_store',
+              'p13_rfp_match', 'p13_rfp_store', 'p13_esc_delete',
+              'p13_exec_pending', 'patch19_f056_entry',
+              'patch19_tick:', 'patch19_poll:', 'patch19_urc:',
+              'patch19_rd_getter:', 'patch19_rd_prompt:',
+              'patch19_rd_045:', 'patch19_f003_scan:',
+              'p18_win_match:', 'p16_capture:',
+              'p16_ok_wait:', 'p16_queue_act:', 'p16_walk:',
+              'Q_VALID', 'MT_ACTIVE', 'DG_MCAP', 'POLL_MAGIC',
+              'WIN_G_ST', 'DG_WGET', 'WIN_P_ST', 'DG_WPRM',
+              'WIN_L_ST', 'DG_W045', 'WIN_SCAN_ST', 'DG_WF03',
+              'DG_WOK', 'DG_WH11', 'WIN_CHAR', 'WIN_SAV_FSR0L',
+              'WIN_SAV_FSR0H', 'WIN_SAV_BSR', 'WIN_SCAN_CNT',
+              '633 ticks', 'AT+CNMI=0,1,0,0,0'):
+    assert token in asm, f'missing {token}'
+# Poll code must arm 0x2BA only: no writes to the shared
+# display/session timers in the tick/poll sections (v3 lesson).
+for sec_name in ('patch19_tick:', 'patch19_poll:'):
+    sec = asm[asm.index(sec_name):]
+    sec = sec[:sec.index('\nstr_cmgl:')]
+    for reg in ('0xD7', '0xD8', '0xDD', '0xDE', '0xDF'):
+        for ln in sec.splitlines():
+            code = ln.split(';')[0]
+            assert not (reg in code and
+                        re.search(r'movwf|clrf|incf|decf|setf|bcf|bsf', code)
+                        and 'movf' not in code and 'iorwf' not in code), \
+                f'{sec_name} writes shared timer {reg}: {ln}'
+assert asm.count('incf    P2BA, 1, 1              ; arm SMS check') == 1
+assert asm.count('call    p16_capture') >= 3, 'capture call sites'
+assert 'call    p16_ok_wait' in asm, 'OK-wait capture missing'
+assert 'queued +CMT first' in asm, 'wrap queue-first missing'
+print('10. source gates: single neutralization (duplicate suppression), '
+      'no index in replied fingerprint, resolution by '
+      'non-reappearance, 3 drain capture sites, F056-entry hook, '
+      'bare "CMT:" H11 comparison, window-counter symbols, '
+      'poll arms 0x2BA only (no shared-timer writes)')
+
+orig_dis = open(DIS_ORIG).read()
+movlb_vals = set(re.findall(r'movlb\s+0x([0-9a-f]+)', orig_dis))
+assert movlb_vals <= {'2', '3', 'f'}, f'stock movlb values {movlb_vals}'
+direct = re.findall(r'movff\s+0x04[0-9a-f][0-9a-f]\b|movff\s+[^,\n]+,\s*0x04[0-9a-f][0-9a-f]\b',
+                    orig_dis)
+assert not direct, f'stock direct refs to bank4 state: {direct}'
+offsets = [int(m.group(1), 16) for m in
+           re.finditer(r'equ\s+0x([0-9A-Fa-f]{2})\s+; 0x04', asm)]
+assert offsets and max(offsets) <= 0xFF, f'bank4 offsets {offsets}'
+assert set(range(0xF1, 0x100)) <= set(offsets), \
+    'window RAM offsets 0xF1-0xFF not all defined'
+assert '0x0400-0x04FF' in asm
+print(f'10b. RAM scan: stock movlb values {sorted(movlb_vals)} only, '
+      'no stock direct refs to 0x0400-0x04FF, patch bank4 offsets '
+      f'max {max(offsets):#04x} (window state/counters 0x04F1-0x04FF); '
+      'stack at 0x0E00 (startup lfsr)')
+
+known_external = {0x0222, 0x0262, 0x0292, 0x035E, 0x0928, 0x0D68,
+                  0x2C66, 0x2E12, 0x478A, 0x48C2, 0x4E40, 0x5224,
+                  0x5264, 0x52A4, 0x56A8, 0x6000, 0x60C4}
+branch_re = re.compile(
+    r'^([0-9a-f]{6}):\s+[0-9a-f]{4}\s+'
+    r'(call|rcall|bra|goto|bz|bnz|bc|bnc|bov|bnov|bn|bnn)\s+0x([0-9a-f]+)')
+audited = 0
+for ln in dis_lines:
+    m = branch_re.match(ln)
+    if not m:
+        continue
+    addr = int(m.group(1), 16)
+    if not (PATCH_BASE <= addr <= p_end):
+        continue
+    tgt = int(m.group(3), 16)
+    audited += 1
+    assert PATCH_BASE <= tgt <= p_end or tgt in known_external, \
+        f'patch19 branch at {addr:#x} -> {tgt:#x} outside block/known'
+print(f'10c. gpdasm audit: {audited} branch/call targets in patch19 '
+      'block, all in-block or known stock/v1 functions')
+
+fixtures = [
+    ('index 3 digits', 0, 0, True, 'normal', True),
+    ('quote pos >80 chars', 0, 0, True, 'normal*', True),
+    ('header format diff', 0, 0, True, 'abnormal', True),
+    ('blank line before body', 0, 0, True, 'normal', True),
+    ('terminating OK absent', 0, 0, True, 'abnormal', True),
+    ('short body result 2', 0, 2, True, 'normal', True),
+    ('long body result 4', 0, 4, True, 'normal', True),
+    ('budget result 5+body', 0, 5, True, 'abnormal', True),
+    ('index invalid + reply', 0, 0, True, 'abnormal', True),
+    ('empty listing', 1, None, False, '-', False),
+]
+for name, r45, r46, body, cls, walk in fixtures:
+    w = None if r46 is None else \
+        (0 if r46 in (0, 2, 4) or (r46 == 5 and body) else r46)
+    assert walk == (r45 == 0 and w == 0), f'fixture {name}'
+    print(f'11. fixture {name}: 045={r45} 046={r46} class={cls} walk={walk}')
+
+
+class RFP:
+    """Replied-fingerprint state machine mirroring patch19.asm (v14 logic)."""
+
+    def __init__(self):
+        self.valid = False
+        self.fp = None
+        self.backlog = 0
+        self.replies = 0
+        self.allowance_used = False
+        self.attempts = 0
+        self.cmgd_ok_seen = False
+
+    def resolve(self):
+        self.valid = False
+        self.backlog = 0
+        self.replies = 0
+        self.allowance_used = False
+        self.attempts = 0
+        self.cmgd_ok_seen = False
+
+    def head(self, fp):
+        if not self.valid or fp != self.fp:
+            if self.valid:
+                self.resolve()
+            return 'walk'
+        if self.replies >= 6:
+            return 'suppress'
+        if self.backlog > 0:
+            self.backlog -= 1
+            self.replies += 1
+            return 'walk'
+        if not self.allowance_used:
+            self.allowance_used = True
+            self.replies += 1
+            return 'walk'
+        return 'suppress'
+
+    def reply_sent(self, fp, backlog):
+        if self.valid and fp == self.fp:
+            return
+        self.valid = True
+        self.fp = fp
+        self.replies = 1
+        self.backlog = backlog
+        self.allowance_used = False
+        self.attempts = 0
+        self.cmgd_ok_seen = False
+
+    def cmgd_ok(self):
+        self.cmgd_ok_seen = True
+
+    def esc_delete(self, ok):
+        if self.attempts >= 3:
+            return False
+        self.attempts += 1
+        if ok:
+            self.cmgd_ok_seen = True
+        return True
+
+    def empty_read_listing(self):
+        if self.valid:
+            self.resolve()
+
+
+def rapid(n):
+    r = RFP()
+    replies = 0
+    for i in range(n):
+        assert r.head('rdmem') == 'walk', f'rapid head {i} suppressed'
+        replies += 1
+        r.reply_sent('rdmem', backlog=n - 1 - i)
+        r.cmgd_ok()
+    return replies, r
+
+
+replies, r = rapid(3)
+assert replies == 3
+r.empty_read_listing()
+assert r.head('rdmem') == 'walk'
+print('11b. mechanism rapid x3 + probe: 3 replies, empty READ sweep '
+      'resolves, probe walks (1 reply)')
+
+replies, r = rapid(5)
+assert replies == 5
+print('11b. mechanism rapid x5: 5 replies (backlog allowance)')
+
+r = RFP()
+assert r.head('rdmem') == 'walk'
+r.reply_sent('rdmem', backlog=0)
+r.cmgd_ok()
+assert r.valid, 'CMGD OK must not resolve'
+assert r.head('rdmem') == 'walk'
+r.reply_sent('rdmem', backlog=0)
+assert r.head('rdmem') == 'suppress'
+assert r.esc_delete(ok=True)
+assert r.valid, 'escalation CMGD OK must not resolve'
+r.empty_read_listing()
+assert not r.valid
+assert r.head('rdmem') == 'walk'
+print('11b. mechanism deletion-ineffective single: 2 replies total, '
+      'then suppress+escalate; resolution only by non-reappearance')
+
+r = RFP()
+r.head('rdmem'); r.reply_sent('rdmem', backlog=0)
+assert r.head('rdmem') == 'walk'
+r.reply_sent('rdmem', backlog=0)
+assert r.head('rdmem') == 'suppress'
+print('11b. mechanism allowance cumulative across firings: '
+      'second firing reappearance suppressed')
+
+r = RFP()
+assert r.head('rdmem') == 'walk'
+r.reply_sent('rdmem', backlog=1)
+total = 1
+for _ in range(10):
+    if r.head('rdmem') == 'suppress':
+        break
+    total += 1
+    r.reply_sent('rdmem', backlog=1)
+assert total == 3, f'bounded replies: total {total} != 3'
+assert r.esc_delete(ok=True)
+assert r.head('reboot') == 'walk'
+print('11b. mechanism undeleted head + reboot behind (capture '
+      'failed): 3 replies (initial+backlog+allowance), then '
+      'suppress+escalate; reboot walks')
+# Large backlog: cumulative reply cap 6 bounds identical replies.
+r = RFP()
+assert r.head('rdmem') == 'walk'
+r.reply_sent('rdmem', backlog=20)
+total = 1
+for _ in range(10):
+    if r.head('rdmem') == 'suppress':
+        break
+    total += 1
+    r.reply_sent('rdmem', backlog=20)
+assert total == 6, f'reply cap: total {total} != 6'
+print('11b. mechanism large backlog: cumulative reply cap 6')
+
+r = RFP()
+r.head('rdmem'); r.reply_sent('rdmem', backlog=0)
+assert r.head('rdmem') == 'walk'
+print('11b. mechanism timing-window second rdmem: allowance walks')
+
+r = RFP()
+r.head('rdmem'); r.reply_sent('rdmem', backlog=0)
+r.head('rdmem'); r.reply_sent('rdmem', backlog=0)
+for i in range(3):
+    assert r.head('rdmem') == 'suppress'
+    assert r.esc_delete(ok=False)
+assert r.head('rdmem') == 'suppress'
+assert not r.esc_delete(ok=False), 'attempts must cap at 3'
+print('11b. mechanism escalation attempts capped at 3, '
+      'suppression bounded by abnormal-bucket/refire caps')
+
+
+
+def stub_f002(pic):
+    """Ring read: next stream char, or 0 (budget tick modelled).
+
+    The stock F002 bytes read the UART ring at 0x0100 with
+    read pointer 0x2D5 / count 0x2D6; the stream bytearray
+    is that residue in order. Returning 0 on empty and
+    decrementing the 0x2DB budget models the ISR tick that
+    bounds every stock/patch wait loop.
+    """
+    if pic.stream:
+        pic.w = pic.stream.pop(0)
+    else:
+        pic.w = 0
+        if pic.ram[0x2DB]:
+            pic.ram[0x2DB] -= 1
+
+
+def stub_f003(pic):
+    """F003 stream-model stub: count residue, then clear.
+
+    In the stream model the remaining stream is exactly the
+    ring residue patch19_f003_scan would scan, so count its
+    "+CMT:" occurrences into DG_WF03 (saturating F) before
+    discarding it, mirroring scan-then-clear. The dedicated
+    F003 fixtures remove this stub and run the real scan +
+    stock body on ring RAM instead.
+    """
+    n = bytes(pic.stream).count(b'+CMT:')
+    if n:
+        pic.ram[0x4F8] = min(0x0F, pic.ram[0x4F8] + n)
+    pic.stream.clear()
+    pic.ram[0x2D4] = pic.ram[0x2D5] = pic.ram[0x2D6] = 0
+
+
+def stub_noop(pic):
+    pass
+
+
+def stub_f045(pic):
+    pic.w = pic.f045_result
+
+
+def stub_send(pic):
+    """Send RAM string at FSR0; record it."""
+    addr = pic.fsr(0)
+    while pic.ram[addr]:
+        pic.sent.append(pic.ram[addr])
+        addr += 1
+    pic.sent.append(0x7C)   # '|' separator
+
+
+def stub_hw_drain(pic):
+    """0x535C UART HW drain: one RX byte consumed, RCIF drops."""
+    pic.hw_drain_calls += 1
+    pic.ram[0xF9E] &= ~0x20
+
+
+def stub_atoi(pic):
+    """0x53E4 decimal parse of the RAM string pushed by the
+    MIC getter (ptr lo/hi on the FSR1 stack). Only the
+    getter's value conversion is stubbed; its F002 window
+    reads, strncmp and F004 tail run as real bytes."""
+    fsr1 = pic.fsr(1)
+    addr = pic.ram[fsr1 - 2] | (pic.ram[fsr1 - 1] << 8)
+    val = 0
+    while 0x30 <= pic.ram[addr] <= 0x39:
+        val = val * 10 + (pic.ram[addr] - 0x30)
+        addr += 1
+    pic.w = val & 0xFF
+
+
+class PIC:
+    """PIC18 subset simulator executing v19 patch + stock bytes.
+
+    Stock F004/F005/getters/045/F056 collection/strncmp run
+    as real bytes; only the stubs above replace modem I/O
+    (F002 stream, F003 residue clear, sends, F012 blink,
+    HW drain, MIC atoi). isr_tick>0 models the Timer0 ISR:
+    every that many steps the 0x2DB budget and the 0x2D7/8
+    LED/display timer decrement once.
+    """
+
+    def __init__(self, rom, entry):
+        self.rom = rom
+        self.entry = entry
+        self.ram = bytearray(0x1000)
+        self.w = 0
+        self.z = False
+        self.c = False
+        self.n = False
+        self.stack = []
+        self.stream = bytearray()   # modem RX stream for F002
+        self.sent = bytearray()     # strings sent via 0x52A4
+        self.f045_result = 1
+        self.stopped = None
+        self.stop_at = {0x48C2}     # stock F055 walk entry
+        self.isr_tick = 0
+        self.hw_drain_calls = 0
+        self.stubs = {0x0222: stub_f002, 0x0262: stub_f003,
+                      0x0928: stub_noop, 0x2C66: stub_f045,
+                      0x5224: stub_noop, 0x5264: stub_noop,
+                      0x52A4: stub_send, 0x535C: stub_hw_drain,
+                      0x53E4: stub_atoi}
+
+    def fsr(self, n):
+        lo = {0: 0xFE9, 1: 0xFE1, 2: 0xFD9}[n]
+        return self.ram[lo] | (self.ram[lo + 1] << 8)
+
+    def set_fsr(self, n, val):
+        lo = {0: 0xFE9, 1: 0xFE1, 2: 0xFD9}[n]
+        self.ram[lo] = val & 0xFF
+        self.ram[lo + 1] = (val >> 8) & 0xFF
+
+    def indirect(self, addr):
+        # FSR indirect registers; returns (address, post_delta)
+        # or None. PLUSW uses W as a signed offset.
+        for n, base in ((0, 0xFEB), (1, 0xFE3), (2, 0xFDB)):
+            if base <= addr <= base + 4:
+                kind = addr - base  # 0 PLUSW 1 PREINC 2 POSTDEC
+                # 3 POSTINC 4 INDF
+                fsr = self.fsr(n)
+                if kind == 0:
+                    off = self.w - 0x100 if self.w & 0x80 else self.w
+                    return (fsr + off) & 0xFFF, 0
+                if kind == 1:
+                    self.set_fsr(n, fsr + 1)
+                    return (fsr + 1) & 0xFFF, 0
+                if kind == 2:
+                    return fsr & 0xFFF, (n, -1)
+                if kind == 3:
+                    return fsr & 0xFFF, (n, 1)
+                return fsr & 0xFFF, 0
+        return None
+
+    def read(self, addr):
+        return self.read_target(addr)[0]
+
+    def read_target(self, addr):
+        # Returns (value, indirect target or None). The post
+        # increment/decrement applies once, on the read; a
+        # read-modify-write instruction must store back to
+        # the returned target directly, not through the
+        # indirect register again (which would post-adjust
+        # a second time, e.g. movf POSTDEC1,F stack pops).
+        ind = self.indirect(addr)
+        if ind is not None:
+            target, post = ind
+            v = self.ram[target]
+            if post:
+                n, delta = post
+                self.set_fsr(n, self.fsr(n) + delta)
+            return v, target
+        return self.ram[addr], None
+
+    def write(self, addr, val):
+        val &= 0xFF
+        ind = self.indirect(addr)
+        if ind is not None:
+            target, post = ind
+            self.ram[target] = val
+            if post:
+                n, delta = post
+                self.set_fsr(n, self.fsr(n) + delta)
+            return
+        self.ram[addr] = val
+
+    def addr(self, f, a):
+        if a:
+            return ((self.ram[0xFE0] & 0x0F) << 8) | f
+        return f if f < 0x60 else 0xF00 | f
+
+    def instr_len(self, pc):
+        w = self.rom.get(pc, 0xFF) | (self.rom.get(pc + 1, 0xFF) << 8)
+        if (w & 0xF000) == 0xC000 or (w & 0xFF00) in (0xEC00, 0xEF00) \
+                or (w & 0xFF00) == 0xEE00:
+            return 4
+        return 2
+
+    def tick(self):
+        if self.ram[0x2DB]:
+            self.ram[0x2DB] -= 1
+        if self.ram[0x2D7] or self.ram[0x2D8]:
+            if self.ram[0x2D7]:
+                self.ram[0x2D7] -= 1
+            else:
+                self.ram[0x2D8] -= 1
+                self.ram[0x2D7] = 0xFF
+
+    def run(self, max_steps=300000):
+        pc = self.entry
+        for step in range(max_steps):
+            if self.isr_tick and step and step % self.isr_tick == 0:
+                self.tick()
+            if pc in self.stop_at:
+                self.stopped = pc
+                return
+            if pc in self.stubs:
+                self.stubs[pc](self)
+                if not self.stack:
+                    return
+                pc = self.stack.pop()
+                continue
+            w = self.rom.get(pc, 0xFF) | (self.rom.get(pc + 1, 0xFF) << 8)
+            w2 = self.rom.get(pc + 2, 0xFF) | (self.rom.get(pc + 3, 0xFF) << 8)
+            f, a, d = w & 0xFF, (w >> 8) & 1, (w >> 9) & 1
+            if w in (0x0000, 0x0004):   # nop / clrwdt
+                pc += 2
+            elif (w & 0xFF00) == 0x0C00:   # retlw
+                self.w = w & 0xFF
+                if not self.stack:
+                    return
+                pc = self.stack.pop()
+            elif w in (0x0012, 0x0013):     # return
+                if not self.stack:
+                    return
+                pc = self.stack.pop()
+            elif w in (0x0008, 0x0009, 0x000A, 0x000B):  # tblrd
+                tbl = self.ram[0xFF6] | (self.ram[0xFF7] << 8) | \
+                    (self.ram[0xFF8] << 16)
+                if w == 0x000B:
+                    tbl += 1
+                self.ram[0xFF5] = self.rom.get(tbl, 0xFF)
+                if w == 0x0009:
+                    tbl += 1
+                elif w == 0x000A:
+                    tbl -= 1
+                self.ram[0xFF6] = tbl & 0xFF
+                self.ram[0xFF7] = (tbl >> 8) & 0xFF
+                self.ram[0xFF8] = (tbl >> 16) & 0xFF
+                pc += 2
+            elif (w & 0xF000) == 0xC000:   # movff
+                assert (w2 & 0xF000) == 0xF000, f'movff 2nd word @{pc:#x}'
+                self.write(w2 & 0xFFF, self.read(w & 0xFFF))
+                pc += 4
+            elif (w & 0xFF00) == 0xEC00:   # call
+                assert (w2 & 0xF000) == 0xF000
+                self.stack.append(pc + 4)
+                pc = ((w & 0xFF) | ((w2 & 0xFFF) << 8)) << 1
+            elif (w & 0xFF00) == 0xEF00:   # goto
+                pc = ((w & 0xFF) | ((w2 & 0xFFF) << 8)) << 1
+            elif (w & 0xFF00) == 0xEE00:   # lfsr
+                n = (w >> 4) & 0x03
+                self.set_fsr(n, ((w & 0x0F) << 8) | (w2 & 0xFF))
+                pc += 4
+            elif (w & 0xF800) == 0xD000:   # bra
+                off = (w & 0x7FF) - 0x800 if w & 0x400 else w & 0x7FF
+                pc += 2 + off * 2
+            elif (w & 0xF800) == 0xD800:   # rcall
+                off = (w & 0x7FF) - 0x800 if w & 0x400 else w & 0x7FF
+                self.stack.append(pc + 2)
+                pc += 2 + off * 2
+            elif (w & 0xFF00) in (0xE000, 0xE100, 0xE200, 0xE300,
+                                  0xE600, 0xE700):
+                off = (w & 0xFF) - 0x100 if w & 0x80 else w & 0xFF
+                cond = {0xE000: self.z, 0xE100: not self.z,
+                        0xE200: self.c, 0xE300: not self.c,
+                        0xE600: self.n, 0xE700: not self.n}[w & 0xFF00]
+                pc += 2 + (off * 2 if cond else 0)
+            elif (w & 0xFFF0) == 0x0100:   # movlb
+                self.ram[0xFE0] = w & 0x0F
+                pc += 2
+            elif (w & 0xFF00) == 0x0E00:   # movlw
+                self.w = w & 0xFF
+                pc += 2
+            elif (w & 0xFF00) == 0x0D00:   # mullw
+                prod = self.w * (w & 0xFF)
+                self.ram[0xFF3] = prod & 0xFF
+                self.ram[0xFF4] = (prod >> 8) & 0xFF
+                pc += 2
+            elif (w & 0xFF00) in (0x0800, 0x0F00, 0x0B00, 0x0900, 0x0A00):
+                k = w & 0xFF
+                op = w & 0xFF00
+                if op == 0x0800:        # sublw
+                    self.c = k >= self.w
+                    self.w = (k - self.w) & 0xFF
+                elif op == 0x0F00:      # addlw
+                    r = self.w + k
+                    self.c = r > 0xFF
+                    self.w = r & 0xFF
+                elif op == 0x0B00:
+                    self.w &= k
+                elif op == 0x0900:
+                    self.w |= k
+                else:
+                    self.w ^= k
+                self.z = self.w == 0
+                self.n = bool(self.w & 0x80)
+                pc += 2
+            elif w == 0x6A00:           # clrw
+                self.w = 0
+                self.z = True
+                pc += 2
+            elif (w & 0xFE00) == 0x6E00:   # movwf
+                self.write(self.addr(f, a), self.w)
+                pc += 2
+            elif (w & 0xFE00) == 0x6A00:   # clrf
+                self.write(self.addr(f, a), 0)
+                self.z = True
+                pc += 2
+            elif (w & 0xFE00) == 0x6800:   # setf
+                self.write(self.addr(f, a), 0xFF)
+                pc += 2
+            elif (w & 0xFE00) in (0x6000, 0x6200, 0x6400, 0x6600):
+                # cpfslt / cpfseq / cpfsgt / tstfsz: skip next
+                val = self.read(self.addr(f, a))
+                op = w & 0xFE00
+                skip = {0x6000: val < self.w, 0x6200: val == self.w,
+                        0x6400: val > self.w, 0x6600: val == 0}[op]
+                pc += 2 + (self.instr_len(pc + 2) if skip else 0)
+            elif (w & 0xFC00) in (0x5000, 0x2800, 0x0400, 0x3800,
+                                  0x2400, 0x5C00, 0x1400, 0x1000,
+                                  0x1800, 0x2C00, 0x3C00, 0x2000,
+                                  0x5400, 0x5800, 0x1C00, 0x4000,
+                                  0x4400, 0x3000, 0x3400, 0x4800,
+                                  0x4C00):
+                ad = self.addr(f, a)
+                val, target = self.read_target(ad)
+                op = w & 0xFC00
+                if op == 0x5000:        # movf
+                    r = val
+                elif op == 0x2800:      # incf
+                    r = (val + 1) & 0xFF
+                elif op == 0x0400:      # decf
+                    r = (val - 1) & 0xFF
+                elif op == 0x3800:      # swapf
+                    r = ((val & 0x0F) << 4) | (val >> 4)
+                elif op == 0x2400:      # addwf
+                    s = val + self.w
+                    self.c = s > 0xFF
+                    r = s & 0xFF
+                elif op == 0x2000:      # addwfc
+                    s = val + self.w + (1 if self.c else 0)
+                    self.c = s > 0xFF
+                    r = s & 0xFF
+                elif op == 0x5C00:      # subwf
+                    self.c = val >= self.w
+                    r = (val - self.w) & 0xFF
+                elif op == 0x5400:      # subfwb
+                    s = self.w - val - (0 if self.c else 1)
+                    self.c = s >= 0
+                    r = s & 0xFF
+                elif op == 0x5800:      # subwfb
+                    s = val - self.w - (0 if self.c else 1)
+                    self.c = s >= 0
+                    r = s & 0xFF
+                elif op == 0x1400:      # andwf
+                    r = val & self.w
+                elif op == 0x1000:      # iorwf
+                    r = val | self.w
+                elif op == 0x1800:      # xorwf
+                    r = val ^ self.w
+                elif op == 0x1C00:      # comf
+                    r = (~val) & 0xFF
+                elif op == 0x4000:      # rrncf
+                    r = ((val & 1) << 7) | (val >> 1)
+                elif op == 0x4400:      # rlncf
+                    r = ((val << 1) & 0xFF) | (val >> 7)
+                elif op == 0x3000:      # rrcf
+                    r = ((1 if self.c else 0) << 7) | (val >> 1)
+                    self.c = bool(val & 1)
+                elif op == 0x3400:      # rlcf
+                    r = ((val << 1) & 0xFF) | (1 if self.c else 0)
+                    self.c = bool(val & 0x80)
+                elif op == 0x2C00:      # decfsz
+                    r = (val - 1) & 0xFF
+                elif op == 0x3C00:      # incfsz
+                    r = (val + 1) & 0xFF
+                elif op == 0x4800:      # infsnz
+                    r = (val + 1) & 0xFF
+                else:                   # dcfsnz
+                    r = (val - 1) & 0xFF
+                if op not in (0x2C00, 0x3C00, 0x4800, 0x4C00):
+                    self.z = r == 0
+                    self.n = bool(r & 0x80)
+                if d:
+                    if target is not None:
+                        self.ram[target] = r
+                    else:
+                        self.write(ad, r)
+                else:
+                    self.w = r
+                skip = (op in (0x2C00, 0x3C00) and r == 0) or \
+                    (op in (0x4800, 0x4C00) and r != 0)
+                pc += 2 + (self.instr_len(pc + 2) if skip else 0)
+            elif (w & 0xFE00) == 0x0200:   # mulwf
+                prod = self.w * self.read(self.addr(f, a))
+                self.ram[0xFF3] = prod & 0xFF
+                self.ram[0xFF4] = (prod >> 8) & 0xFF
+                pc += 2
+            elif (w & 0xF000) in (0xA000, 0xB000, 0x8000, 0x9000, 0x7000):
+                bit = (w >> 9) & 7
+                ad = self.addr(f, a)
+                val, target = self.read_target(ad)
+                op = w & 0xF000
+                if op == 0xA000:    # btfss: skip if set
+                    pc += 2 + (self.instr_len(pc + 2)
+                               if (val >> bit) & 1 else 0)
+                elif op == 0xB000:  # btfsc: skip if clear
+                    pc += 2 + (self.instr_len(pc + 2)
+                               if not (val >> bit) & 1 else 0)
+                elif op == 0x8000:  # bsf
+                    self.ram[target if target is not None else ad] = val | (1 << bit)
+                    pc += 2
+                elif op == 0x9000:  # bcf
+                    self.ram[target if target is not None else ad] = val & ~(1 << bit)
+                    pc += 2
+                else:               # btg
+                    self.ram[target if target is not None else ad] = val ^ (1 << bit)
+                    pc += 2
+            else:
+                raise AssertionError(f'simulator: unknown opcode '
+                                     f'{w:04x} at {pc:#x}')
+        raise AssertionError('simulator: step limit')
+
+
+ENTRY = sym['patch19_f056_entry']
+# Window counters preset to distinct digits so the DG w=
+# order GPLOFH is proven: G=1 P=2 L=3 F=4 O=5 H=6.
+DG_STATE = {0x0400: 0, 0x0401: ord('1'), 0x0402: ord('2'),
+            0x0403: 0, 0x0404: 2, 0x0405: 1, 0x0406: 2,
+            0x0407: 0, 0x0408: 1, 0x0416: 3, 0x0417: 2, 0x0424: 0,
+            0x0428: 1, 0x042C: 2, 0x042D: 1, 0x042E: 0,
+            0x042F: 3, 0x0430: 1,
+            0x04F2: 1, 0x04F4: 2, 0x04F6: 3, 0x04F8: 4,
+            0x04F9: 5, 0x04FA: 6}
+
+
+def run_append(body, dg=None, calls=1):
+    pic = PIC(v19, ENTRY)
+    for addr, val in (dg or DG_STATE).items():
+        pic.ram[addr] = val
+    pic.ram[0x200:0x200 + len(body)] = body
+    if len(body) < 0xAA:
+        pic.ram[0x200 + len(body)] = 0
+    sentinel = bytes(range(0xA0, 0xB0))
+    pic.ram[0x2AA:0x2BA] = sentinel
+    for _ in range(calls):
+        pic.set_fsr(1, 0x0E00)
+        pic.ram[0xFD9] = 0x34
+        pic.ram[0xFE0] = 2
+        pic.w = 0x5A
+        pic.run()
+        assert pic.ram[0xE00] == 0x34, 'shouldered frame push missing'
+        assert pic.fsr(1) == 0x0E01, 'FSR1 not advanced by shoulder'
+        assert pic.w == 0x5A, 'W not preserved'
+        assert pic.ram[0xFE0] == 2, 'BSR not preserved'
+    assert bytes(pic.ram[0x2AA:0x2BA]) == sentinel, \
+        'sender buffer overrun'
+    end = pic.ram.index(0, 0x200)
+    return bytes(pic.ram[0x200:end])
+
+
+gain = b'GAIN SP:5 MIC:10\nN1:117'
+expect = gain + b'\nDG r=0 i=12 c=1 h=02 t=1 k=0 d=1 p=0 q=3 n=2 a=2 g=1 l=0 m=31 w=123456 V19'
+got = run_append(gain)
+assert got == expect, f'GAIN append: {got!r} != {expect!r}'
+print(f'11c. body GAIN report -> {got.decode()!r}')
+got2 = run_append(gain, calls=2)
+assert got2 == expect, f'idempotence: {got2!r}'
+print('11c. body GAIN report, F056 called twice: DG appended once '
+      '(idempotent " V19" suffix)')
+for body in (b'wonw', b'Write mode is OFF', b'start reboot',
+             b'reboot completed.', b'n1t123t'):
+    got = run_append(body)
+    assert got == body + b' DG! V19', f'{body!r} -> {got!r}'
+    print(f'11c. body {body.decode()!r} -> {got.decode()!r} '
+          '(marker + DG! self-report)')
+dg_bad = dict(DG_STATE)
+dg_bad[0x0404] = 0xFF
+dg_bad[0x0405] = 0xFF
+got = run_append(gain, dg=dg_bad)
+assert b'i=- c=F' in got, f'invalid index/CMGD DG: {got!r}'
+print(f'11c. body GAIN, index invalid + no CMGD -> {got.decode()!r}')
+long_gain = b'GAIN ' + b'x' * 85
+assert len(long_gain) == 90
+got = run_append(long_gain)
+assert got == long_gain + b' DG! V19', 'long GAIN self-report'
+print('11c. body GAIN 90 chars (> DG cap 0x59) -> DG! V19 self-report')
+edge_gain = b'GAIN ' + b'x' * 84
+assert len(edge_gain) == 89
+got = run_append(edge_gain)
+assert got.startswith(edge_gain + b'\nDG r=') and got.endswith(b' V19')
+assert b' w=123456 V19' in got
+assert len(got) == 164, len(got)
+print('11c. body GAIN 89 chars (= DG cap 0x59) -> DG line appended '
+      '(164 total; worst-case DG stays before 0x02AA), '
+      'sender buffer intact')
+edge = b'y' * 161
+got = run_append(edge)
+assert got == edge + b' DG! V19' and len(got) == 169
+print('11c. body 161 chars -> DG! V19 fits exactly before sender buffer')
+over = b'y' * 162
+got = run_append(over)
+assert got == over
+print('11c. body 162 chars -> unchanged (no room; documented limit)')
+got = run_append(b'')
+assert got == b''
+print('11c. body empty -> unchanged')
+got = run_append(b'hello V19')
+assert got == b'hello V19'
+print('11c. body already ending " V19" -> unchanged')
+pic = PIC(v19, ENTRY)
+for addr, val in DG_STATE.items():
+    pic.ram[addr] = val
+pic.ram[0x200:0x2AA] = b'z' * 0xAA
+pic.ram[0x2AA:0x2BA] = bytes(range(0xA0, 0xB0))
+pic.set_fsr(1, 0x0E00)
+pic.ram[0xFD9] = 0x34
+pic.ram[0xFE0] = 2
+pic.w = 0x5A
+pic.run()
+assert bytes(pic.ram[0x200:0x2AA]) == b'z' * 0xAA
+assert bytes(pic.ram[0x2AA:0x2BA]) == bytes(range(0xA0, 0xB0))
+print('11c. body no NUL in 170 bytes -> unchanged, sender intact')
+
+
+# --- 11d. poll fixtures: execute actual patch19_tick/poll bytes ---
+TICK = sym['patch19_tick']
+POLL = sym['patch19_poll']
+SHARED = {0x2D7: 0x11, 0x2D8: 0x22, 0x2DD: 0x33, 0x2DE: 0x44,
+          0x2DF: 0x55}
+
+
+def run_poll(entry, ram_init):
+    pic = PIC(v19, entry)
+    init = dict(SHARED)
+    init.update(ram_init)
+    for addr, val in init.items():
+        pic.ram[addr] = val
+    pic.ram[0xFE0] = 2          # BSR=2 on entry (ISR body / preamble)
+    pic.w = 0x5A
+    pic.run()
+    assert pic.ram[0xFE0] == 2, 'poll/tick BSR not restored to 2'
+    for addr in SHARED:
+        assert pic.ram[addr] == init[addr], \
+            f'shared timer {addr:#x} written by poll/tick'
+    return pic
+
+
+def countdown(pic):
+    return pic.ram[0x0429] | (pic.ram[0x042A] << 8)
+
+
+# tick: decrement, borrow, saturation; shoulder W/Z from 0x2D7/8.
+pic = run_poll(TICK, {0x0429: 2, 0x042A: 0, 0x2D7: 0, 0x2D8: 0})
+assert countdown(pic) == 1 and pic.w == 0 and pic.z
+print('11d. tick countdown 2->1, shoulder W/Z = stock 0x2D7|0x2D8 test')
+pic = run_poll(TICK, {0x0429: 0, 0x042A: 1, 0x2D7: 0x11, 0x2D8: 0x22})
+assert countdown(pic) == 0xFF and pic.w == (0x11 | 0x22) and not pic.z
+print('11d. tick countdown 0x0100->0x00FF (borrow), shoulder nonzero')
+pic = run_poll(TICK, {0x0429: 0, 0x042A: 0})
+assert countdown(pic) == 0
+print('11d. tick countdown saturates at 0 (no wrap to 0xFFFF)')
+
+IDLE = {0x042B: 0xA5, 0x0429: 0, 0x042A: 0, 0x2BA: 0,
+        0x042C: 0, 0x042D: 0,
+        0x303: 0, 0x300: 2, 0x2E6: 8, 0x2B8: 0, 0x2B9: 0}
+pic = run_poll(POLL, dict(IDLE))
+assert pic.ram[0x2BA] == 1, 'due+idle must arm 0x2BA'
+assert countdown(pic) == 633, f'reload {countdown(pic)} != 633'
+assert pic.ram[0x042C] == 1, 'DG a= must count the arm'
+assert pic.w == 0 and pic.z, 'poll shoulder W/Z must match stock pair'
+print('11d. poll due + idle: arms 0x2BA only, DG a=1, reloads 633 '
+      'ticks (~15 s), shared timers untouched, shoulder intact')
+
+pic = run_poll(POLL, {**IDLE, 0x0429: 10, 0x042D: 0x81})
+assert pic.ram[0x2BA] == 0 and countdown(pic) == 10
+assert pic.ram[0x042D] == 0x01, 'not-due must clear the g= latch'
+print('11d. poll not due: no arm, countdown untouched, g= latch cleared')
+
+pic = run_poll(POLL, {**IDLE, 0x042B: 0x00})
+assert pic.ram[0x2BA] == 0 and countdown(pic) == 0
+print('11d. poll before boot-init magic: no arm')
+
+for name, over in (('call/transaction 0x303!=0', {0x303: 1}),
+                   ('dial state 3', {0x300: 3}),
+                   ('call state 4', {0x300: 4}),
+                   ('call state 5', {0x300: 5}),
+                   ('not stable idle 0x2E6!=8', {0x2E6: 0})):
+    pic = run_poll(POLL, {**IDLE, **over})
+    assert pic.ram[0x2BA] == 0, f'{name}: must not arm'
+    assert countdown(pic) == 0, f'{name}: countdown must stay 0 (defer)'
+    assert pic.ram[0x042D] == 0x81, f'{name}: DG g= episode not counted'
+    pic2 = run_poll(POLL, {**IDLE, **over, 0x042D: pic.ram[0x042D]})
+    assert pic2.ram[0x042D] == 0x81, f'{name}: g= must count episodes only'
+    print(f'11d. poll due + {name}: deferred, no arm, DG g=1 (episode, '
+          'latched), retry next pass')
+
+pic = run_poll(POLL, {**IDLE, 0x2BA: 1})
+assert pic.ram[0x2BA] == 1 and countdown(pic) == 633
+assert pic.ram[0x042C] == 0, 'DG a= must not count a real request'
+print('11d. poll due + real request pending: no double arm, '
+      'countdown reloaded (that firing is the check)')
+
+# Listing outcomes downstream of a poll arm (normal consumer path):
+# empty listing -> 045 result 1 -> no walk, no reply, no deletion;
+# stranded message -> 045/046 normal -> walk (firing path).
+for name, r45, r46, walk in (('empty listing', 1, None, False),
+                             ('stranded reboot', 0, 0, True),
+                             ('stranded rdmem', 0, 0, True)):
+    w = None if r46 is None else (0 if r46 in (0, 2, 4) else r46)
+    assert walk == (r45 == 0 and w == 0), name
+    print(f'11d. poll arm -> {name}: walk={walk} '
+          + ('(no reply/deletion)' if not walk else '(normal firing)'))
+
+
+# --- 11e. +CMT capture fixtures: actual bytes, stubbed stream ---
+CMT = b'+CMT: "12345",,"26/12/18,21:00:00+36"\r\n'
+Q_VALID, Q_SLEN, Q_BLEN = 0x431, 0x432, 0x433
+Q_SND, Q_BODY = 0x434, 0x444
+DG_MCAP, DG_MOVF, MT_ACTIVE = 0x42F, 0x430, 0x4E5
+# v19 window RAM (final layout: matcher state + counter
+# adjacent pairs, then OK/H11 counters and scratch).
+WIN_G_ST, DG_WGET = 0x4F1, 0x4F2
+WIN_P_ST, DG_WPRM = 0x4F3, 0x4F4
+WIN_L_ST, DG_W045 = 0x4F5, 0x4F6
+WIN_SCAN_ST, DG_WF03 = 0x4F7, 0x4F8
+DG_WOK, DG_WH11 = 0x4F9, 0x4FA
+
+
+def run_pic(entry, stream=b'', ram_init=None, stop_at=None,
+            fsr1=0x0E00, fsr2=0x0E80, bsr=2, w=None,
+            isr_tick=0, unstub=(), extra_stubs=None):
+    pic = PIC(v19, entry)
+    pic.stream = bytearray(stream)
+    for addr, val in (ram_init or {}).items():
+        if isinstance(val, (bytes, bytearray)):
+            pic.ram[addr:addr + len(val)] = val
+        else:
+            pic.ram[addr] = val
+    pic.set_fsr(1, fsr1)
+    pic.set_fsr(2, fsr2)
+    pic.ram[0xFE0] = bsr
+    if w is not None:
+        pic.w = w
+    if stop_at is not None:
+        pic.stop_at = set(stop_at)
+    pic.isr_tick = isr_tick
+    for addr in unstub:
+        pic.stubs.pop(addr, None)
+    if extra_stubs:
+        pic.stubs.update(extra_stubs)
+    pic.run()
+    return pic
+
+
+def run_urc(stream, ram_init=None):
+    """patch19_urc with real stock F005 collect/classify.
+
+    Callers push a budget argument (0x54 at the sites) before
+    calling; F005 first waits for LF (leading blank line),
+    then collects the URC line at 0x0323 and classifies it
+    with real strncmp bytes. Only F002 is stubbed.
+    """
+    init = dict(ram_init or {})
+    init[0x0E00] = 0x54        # stacked F005 budget argument
+    return run_pic(sym['patch19_urc'], b'\r\n' + stream, init,
+                   fsr1=0x0E01)
+
+
+def queued(pic):
+    assert pic.ram[Q_VALID] == 1, 'queue not valid'
+    slen, blen = pic.ram[Q_SLEN], pic.ram[Q_BLEN]
+    return (bytes(pic.ram[Q_SND:Q_SND + slen]),
+            bytes(pic.ram[Q_BODY:Q_BODY + blen]))
+
+
+# Idle URC capture (capture point 1, real F005).
+pic = run_urc(CMT + b'reboot\r\n')
+assert pic.w == 7, f'URC code {pic.w} != 7'
+assert queued(pic) == (b'12345', b'reboot\r\n'), queued(pic)
+assert pic.ram[DG_MCAP] == 1 and pic.ram[0x2BA] == 1
+assert pic.ram[0xFE0] == 2, 'URC BSR not preserved'
+print('11e. idle URC +CMT reboot (real F005 collect/classify): '
+      'captured to queue, code 7, DG m=10, consumer armed')
+
+# In-call arrival: queued, consumer gate stays closed.
+pic = run_urc(CMT + b'reboot\r\n', {0x303: 1, 0x2E6: 0})
+assert queued(pic)[1] == b'reboot\r\n' and pic.ram[0x2BA] == 1
+assert not (pic.ram[0x303] == 0 and pic.ram[0x2E6] == 8), \
+    'consumer gate must stay closed during a call'
+print('11e. in-call +CMT (real F005): queued and held behind '
+      'consumer gate (0x303!=0 / 0x2E6!=8), fires when gate opens')
+
+# Existing paths unbroken: +CMTI, RING, partial header.
+# Real F005 codes: +CMTI=7 (and it increments 0x2BA itself),
+# RING=6.
+pic = run_urc(b'+CMTI: "SM",1\r\n')
+assert pic.w == 7 and pic.ram[Q_VALID] == 0 and pic.ram[DG_MCAP] == 0
+assert pic.ram[0x2BA] == 1, 'stock F005 +CMTI must arm 0x2BA'
+print('11e. +CMTI URC (real F005): code 7, no capture, '
+      'stock 0x2BA arm intact')
+pic = run_urc(b'RING\r\n')
+assert pic.w == 6 and pic.ram[Q_VALID] == 0
+print('11e. RING URC (real F005): code 6, no capture')
+pic = run_urc(b'+CMT: "123')
+assert pic.w == 0xFF and pic.ram[Q_VALID] == 0
+assert pic.ram[DG_MOVF] == 1 and pic.ram[0x2BA] == 1
+print('11e. partial +CMT header (real F005 collect budget): '
+      'failure counted DG m=01, code 0xFF returned, listing armed')
+
+# Queue overflow: second arrival discarded, queue intact.
+pic = run_urc(CMT + b'wonw\r\n',
+              {Q_VALID: 1, Q_SLEN: 5, Q_BLEN: 8,
+               Q_SND: b'12345', Q_BODY: b'reboot\r\n'})
+assert pic.w == 7 and queued(pic) == (b'12345', b'reboot\r\n')
+assert pic.ram[DG_MOVF] == 1 and pic.ram[DG_MCAP] == 0
+assert bytes(pic.stream) == b'', 'overflow stream must be consumed'
+print('11e. queue overflow (real F005): arrival read-and-discarded, '
+      'queued message intact, DG m=01, stream consumed')
+
+# Sender-format variants (assumed +CMT form is unconfirmed).
+for name, hdr, want in (
+        ('unquoted sender', b'+CMT: 12345,,x\r\n', b'12345'),
+        ('sender in 3rd quotes', b'+CMT: "",,"12345",x\r\n', b'12345'),
+        ('no sender, quotes seen', b'+CMT: "","26/12/18"\r\n', b'')):
+    pic = run_urc(hdr + b'reboot\r\n')
+    assert queued(pic) == (want, b'reboot\r\n'), (name, queued(pic))
+    print(f'11e. format variant {name} (real F005): '
+          f'sender {want!r}, body queued')
+
+# Blank lines before body, long body truncation, body timeout.
+pic = run_urc(CMT + b'\r\n\r\nreboot\r\n')
+assert queued(pic)[1] == b'reboot\r\n'
+print('11e. blank lines before body: re-read, reboot queued')
+pic = run_urc(CMT + b'x' * 200 + b'\n')
+assert pic.ram[Q_BLEN] == 0xA0, pic.ram[Q_BLEN]
+print('11e. long body 200 chars: truncated to 0xA0, rest discarded')
+pic = run_urc(CMT)
+assert pic.w == 7 and pic.ram[Q_VALID] == 0 and pic.ram[DG_MOVF] == 1
+print('11e. body timeout: failure counted DG m=01, nothing queued')
+
+# Drain during a CMGL response (capture point 2).
+pic = run_pic(sym['p6_drain'],
+              b'\r\n+CMGL: 1,"REC READ","12345",x\r\nrdmem\r\n'
+              + CMT + b'reboot\r\n\r\nOK\r\n')
+assert queued(pic) == (b'12345', b'reboot\r\n'), queued(pic)
+assert pic.ram[0x406] >= 1, 'listing header count lost'
+print('11e. drain in CMGL response: listing header counted, '
+      'interleaved +CMT reboot captured')
+pic = run_pic(sym['p6_drain'], b'+CMT: "123')
+assert pic.ram[Q_VALID] == 0 and pic.ram[DG_MOVF] >= 1
+print('11e. drain partial +CMT header: completion timeout counted '
+      'in DG m= low nibble, drain still terminates')
+
+# CMGD OK wait (p16_ok_wait, used by p11_delete/patch6_cmgs_ok).
+pic = run_pic(sym['p16_ok_wait'], CMT + b'reboot\r\n\r\nOK\r\n')
+assert pic.w == 1 and queued(pic)[1] == b'reboot\r\n'
+assert pic.ram[DG_WOK] == 0, 'captured +CMT must not count as discarded'
+print('11e. CMGD OK wait +CMT before OK: captured, wait returns OK, '
+      'DG w= O digit unchanged')
+pic = run_pic(sym['p16_ok_wait'], b'+CMTxyz\r\nOK\r\n')
+assert pic.w == 1 and pic.ram[Q_VALID] == 0
+assert pic.ram[DG_WOK] == 1, 'discarded +CMT-headed line not counted'
+print('11e. OK wait +CMTxyz (no colon) then OK: W=1, no capture, '
+      'DG_WOK=1')
+for name, stream, want in (('plain OK', b'\r\nOK\r\n', 1),
+                           ('ERROR', b'\r\nERROR\r\n', 0),
+                           ('+CME ERROR', b'+CME ERROR: 10\r\n', 0),
+                           ('other line then OK',
+                            b'+CMGS: 12\r\nOK\r\n', 1)):
+    pic = run_pic(sym['p16_ok_wait'], stream)
+    assert pic.w == want and pic.ram[Q_VALID] == 0, name
+    assert pic.ram[DG_WOK] == 0, f'{name}: DG_WOK must not count'
+    print(f'11e. OK wait {name}: W={want}, no capture, DG_WOK=0')
+
+# Queue activation into the stock walk entry.
+pic = run_pic(sym['p16_queue_act'], b'',
+              {Q_VALID: 1, Q_SLEN: 5, Q_BLEN: 8,
+               Q_SND: b'12345', Q_BODY: b'reboot\r\n'})
+assert pic.stopped == 0x48C2, f'walk entry not reached: {pic.stopped}'
+assert bytes(pic.ram[0x200:0x208]) == b'reboot\r\n'
+assert bytes(pic.ram[0x2AA:0x2AF]) == b'12345'
+assert pic.ram[0x2BB] == 8 and pic.ram[0x2BC] == 5
+assert pic.ram[Q_VALID] == 0 and pic.ram[MT_ACTIVE] == 1
+assert pic.ram[0x2BD] == 0 and pic.ram[0x30E] == 0, \
+    'queue activation must preserve session state 0x2BD'
+assert pic.ram[0x2FB] == 0xFF, 'captured index must be invalid'
+print('11e. queue activation: body/sender/lengths loaded to '
+      '0x0200/0x02AA/0x2BB/0x2BC, MT_ACTIVE set, stock walk '
+      'entry 0x48C2 reached (PREBOOT reboot check applies)')
+
+# --- 11f. session fixtures (v16 defect fix, kept in v19) ---
+pic = run_pic(sym['p16_queue_act'], b'',
+              {Q_VALID: 1, Q_SLEN: 5, Q_BLEN: 7,
+               Q_SND: b'12345', Q_BODY: b'rdmem\r\n', 0x2BD: 0})
+assert pic.stopped == 0x48C2 and pic.ram[0x2BD] == 0, \
+    'rdmem queue activation must preserve 0x2BD=0'
+assert bytes(pic.ram[0x200:0x207]) == b'rdmem\r\n'
+assert bytes(v19[a] for a in range(0x4D34, 0x4D38)) == \
+    b'\xbd\x51\x09\xe1', 'stock R gate bytes changed'
+assert call_target(v19, 0x4D38) == 0x39BC, 'R report call moved'
+print('11f. session rdmem: 0x2BD=0 preserved through queue '
+      'activation; stock R gate bnz @0x4D36 not taken, '
+      'call 0x39BC @0x4D38 reached (report generation)')
+pic = run_pic(sym['p16_queue_act'], b'',
+              {Q_VALID: 1, Q_SLEN: 5, Q_BLEN: 6,
+               Q_SND: b'12345', Q_BODY: b'wonw\r\n', 0x2BD: 0})
+assert pic.stopped == 0x48C2 and pic.ram[0x2BD] == 0
+assert bytes(v19[a] for a in range(0x4C04, 0x4C08)) == \
+    b'\x01\x0e\xbd\x6f', 'stock W session-set bytes changed'
+pic = run_pic(sym['p16_queue_act'], b'',
+              {Q_VALID: 1, Q_SLEN: 5, Q_BLEN: 7,
+               Q_SND: b'12345', Q_BODY: b'woffw\r\n', 0x2BD: 2})
+assert pic.stopped == 0x48C2 and pic.ram[0x2BD] == 2, \
+    'woffw queue activation must preserve 0x2BD=2'
+assert bytes(v19[a] for a in range(0x4DF6, 0x4DFA)) == \
+    b'\xbd\x5d\x12\xe1', 'stock woffw gate bytes changed'
+assert call_target(v19, 0x4DFA) == 0x39BC, 'woffw report call moved'
+print('11f. session wonw->woffw: activation preserves 0x2BD '
+      '(0 then 2); stock W handler sets 0x2BD=1 @0x4C04, '
+      'send-phase gate falls through to call 0x39BC @0x4DFA '
+      '(woffw report reached)')
+pic = run_pic(sym['p16_queue_act'], b'',
+              {Q_VALID: 1, Q_SLEN: 5, Q_BLEN: 7,
+               Q_SND: b'12345', Q_BODY: b'rdmem\r\n', 0x2BD: 1})
+assert pic.stopped == 0x48C2 and pic.ram[0x2BD] == 1
+print('11f. session rdmem during session: 0x2BD=1 preserved '
+      '(stock semantics inherited, R gate skips report)')
+
+# MT deletion bypass at the CMGD hook.
+pic = run_pic(sym['patch8_cmgd'], b'', {MT_ACTIVE: 1, 0x2FD: 0})
+assert pic.ram[0x2FD] & 0x02, 'PFLAGS bit1 (sent/done) not set'
+assert pic.ram[0x405] == 0xFF, 'DG c= must be F (no CMGD)'
+assert bytes(pic.sent) == b'', 'CMGD must not be sent for mt=2'
+print('11e. MT deletion bypass: no CMGD sent, sent/done marked, '
+      'DG c=F')
+
+# Listing result DG l= and MT_ACTIVE takeover.
+pic = run_pic(sym['patch11_045call'], b'', {MT_ACTIVE: 1, 0x42E: 1})
+assert pic.ram[0x42E] == 0, 'empty listing must set l=0'
+pic2 = PIC(v19, sym['patch11_045call'])
+pic2.f045_result = 0
+pic2.ram[MT_ACTIVE] = 1
+pic2.ram[0x42E] = 0
+pic2.set_fsr(1, 0x0E00)
+pic2.ram[0xFE0] = 2
+pic2.run()
+assert pic2.ram[0x42E] == 1, 'header listing must set l=1'
+assert pic2.ram[MT_ACTIVE] == 0, 'listing capture must end MT_ACTIVE'
+print('11e. listing DG l=: empty -> 0, header -> 1 and MT_ACTIVE '
+      'cleared (stored-message deletion resumes)')
+
+
+# --- 11g. arrival-phase / window-counter fixtures ---
+# Matcher unit behaviour through patch19_rd_getter: returned
+# chars are unchanged, BSR=2 on return, "+CMT:" completion
+# counts once (saturating F), mismatch restarts on '+',
+# char 0 leaves the state unchanged.
+def run_rd(entry, data, state_addr, counter_addr, state=0, counter=0):
+    chars = bytearray()
+    for ch in data:
+        pic = run_pic(entry, bytes([ch]),
+                      {state_addr: state, counter_addr: counter})
+        assert pic.ram[0xFE0] == 2, 'rd_* must return BSR=2'
+        chars.append(pic.w)
+        state = pic.ram[state_addr]
+        counter = pic.ram[counter_addr]
+    return bytes(chars), state, counter
+
+
+chars, state, count = run_rd(sym['patch19_rd_getter'], b'+CMT: x\r\n',
+                             WIN_G_ST, DG_WGET)
+assert chars == b'+CMT: x\r\n' and state == 0 and count == 1
+print('11g. rd_getter stream "+CMT: x": chars unchanged, '
+      'DG_WGET=1, matcher state reset, BSR=2')
+chars, state, count = run_rd(sym['patch19_rd_getter'], b'+CM+CMT:',
+                             WIN_G_ST, DG_WGET)
+assert chars == b'+CM+CMT:' and count == 1
+print('11g. rd_getter "+CM+CMT:": mismatch restarts on +, DG_WGET=1')
+chars, state, count = run_rd(sym['patch19_rd_getter'], b'+CMT:',
+                             WIN_G_ST, DG_WGET, counter=0x0F)
+assert count == 0x0F, 'window counter must saturate at F'
+print('11g. rd_getter saturation: DG_WGET stays F')
+pic = run_pic(sym['patch19_rd_getter'], b'',
+              {WIN_G_ST: 2, DG_WGET: 0, 0x2DB: 10})
+assert pic.w == 0 and pic.ram[WIN_G_ST] == 2 and pic.ram[DG_WGET] == 0
+assert pic.ram[0xFE0] == 2
+print('11g. rd_getter no char: W=0, matcher state unchanged, BSR=2')
+for name, entry, st, ctr in (
+        ('rd_prompt', sym['patch19_rd_prompt'], WIN_P_ST, DG_WPRM),
+        ('rd_045', sym['patch19_rd_045'], WIN_L_ST, DG_W045)):
+    chars, state, count = run_rd(entry, b'xx+CMT:', st, ctr)
+    assert chars == b'xx+CMT:' and count == 1, name
+    print(f'11g. {name} stream "xx+CMT:": chars unchanged, counter=1')
+
+# Stock CLVL getter 0x0D68 (real bytes; F060 send stubbed,
+# F004 tail + strncmp real). Normal response parses SP=5.
+pic = run_pic(0x0D68, b'\r\n+CLVL: 5\r\n\r\nOK\r\n')
+assert pic.w == 5, f'CLVL SP {pic.w} != 5'
+assert pic.ram[DG_WGET] == 0 and bytes(pic.stream) == b''
+print('11g. stock CLVL getter normal response: SP=5, DG_WGET=0, '
+      'stream fully consumed')
+# +CMT arriving in the getter window: the ':' of "+CMT:"
+# ends the colon search, the header rest is consumed as the
+# value line (parse fails, SP=0), reboot line is consumed by
+# the F004 tail. The loss is counted, behaviour unchanged.
+pic = run_pic(0x0D68, b'+CMT: "12345",,"x"\r\nreboot\r\n\r\nOK\r\n')
+assert pic.w == 0, f'CLVL SP after +CMT {pic.w} != 0'
+assert pic.ram[DG_WGET] == 1 and pic.ram[Q_VALID] == 0
+print('11g. stock CLVL getter +CMT in window: SP=0 (value line '
+      'consumed), DG_WGET=1, nothing queued')
+# Stock MIC getter 0x0EF0 (atoi 0x53E4 stubbed only).
+pic = run_pic(0x0EF0, b'\r\n%MICGAIN: 15\r\n\r\nOK\r\n',
+              isr_tick=20)  # tail budget wait needs ISR ticks
+assert pic.w == 15, f'MIC value {pic.w} != 15'
+assert pic.ram[DG_WGET] == 0
+print('11g. stock MIC getter normal response: value=15, DG_WGET=0')
+pic = run_pic(0x0EF0, b'+CMT: "12345",,"x"\r\nreboot\r\n',
+              isr_tick=20)
+assert pic.w == 0 and pic.ram[DG_WGET] == 1 and pic.ram[Q_VALID] == 0
+print('11g. stock MIC getter +CMT in window: value=0, DG_WGET=1, '
+      'nothing queued')
+
+# F056 prompt wait from the stock collection point 0x4E7C.
+# Frame as at that point in F056: FSR2=0x0E01 (locals),
+# FSR1=0x0E03. Stop at prompt-detected 0x4E9A.
+pic = run_pic(0x4E7C, b'+CMT: "12345",,"x"\r\nreboot\r\n>',
+              stop_at={0x4E9A}, fsr1=0x0E03, fsr2=0x0E01)
+assert pic.stopped == 0x4E9A and pic.ram[DG_WPRM] == 1
+assert bytes(pic.stream) == b'' and pic.ram[0x0E01] == ord('>')
+assert pic.ram[Q_VALID] == 0
+print('11g. F056 prompt wait +CMT before ">": prompt reached, '
+      'all chars consumed as before, DG_WPRM=1, nothing queued')
+pic = run_pic(0x4E7C, b'\r\n>', stop_at={0x4E9A},
+              fsr1=0x0E03, fsr2=0x0E01)
+assert pic.stopped == 0x4E9A and pic.ram[DG_WPRM] == 0
+print('11g. F056 prompt wait normal: prompt reached, DG_WPRM=0')
+
+# CMGS completion wait from the stock collection point
+# 0x4EE2: '+' search + collection + strncmp 0x55EA are real
+# bytes; the header buffer is built by stock code ("CMT: "
+# after the consumed '+'), never pre-placed. LED waits and
+# budgets run on the ISR tick model; stop at the send-
+# completion side 0x4FBC.
+pic = run_pic(0x4EE2,
+              b'\r\n+CMT: "12345",,"x"\r\nreboot\r\n'
+              b'+CMGS: 12\r\nOK\r\n',
+              stop_at={0x4FBC}, fsr1=0x0E03, fsr2=0x0E01,
+              isr_tick=100)
+assert pic.stopped == 0x4FBC, f'completion side not reached: {pic.stopped}'
+assert queued(pic) == (b'12345', b'reboot\r\n'), queued(pic)
+assert pic.ram[DG_WH11] == 0 and pic.ram[DG_MCAP] == 1
+assert pic.ram[0x2D3] == 1, 'send confirmation P056STAT not set'
+assert bytes(pic.stream) == b''
+print('11g. CMGS completion wait +CMT then +CMGS/OK (stock '
+      'collection from 0x4EE2): reboot queued by H11, '
+      '+CMGS matched, OK wait passed, 0x4FBC reached, DG_WH11=0')
+pic = run_pic(0x4EE2, b'\r\n+CMGS: 12\r\nOK\r\n',
+              stop_at={0x4FBC}, fsr1=0x0E03, fsr2=0x0E01,
+              isr_tick=100)
+assert pic.stopped == 0x4FBC and pic.ram[Q_VALID] == 0
+assert pic.ram[DG_WH11] == 0 and pic.ram[0x2D3] == 1
+print('11g. CMGS completion wait normal +CMGS/OK: 0x4FBC '
+      'reached, nothing queued, DG_WH11=0')
+# Mismatch (+CMTI): H11 flush counted, ring residue cleared
+# by F003, collection resumes and budget expiry exits to
+# the completion side.
+pic = run_pic(0x4EE2,
+              b'\r\n+CMTI: "SM",1\r\n+CMGS: 12\r\nOK\r\n',
+              stop_at={0x4FBC}, fsr1=0x0E03, fsr2=0x0E01,
+              isr_tick=100)
+assert pic.stopped == 0x4FBC
+assert pic.ram[DG_WH11] == 1 and pic.ram[Q_VALID] == 0
+assert bytes(pic.stream) == b'', 'flush must clear ring residue'
+print('11g. CMGS completion wait +CMTI mismatch: DG_WH11=1, '
+      'residue flushed, nothing queued, collection resumed '
+      'to budget-exit 0x4FBC')
+
+# F003 scan on ring RAM (direct entry): preservation and
+# shouldered frame push, wrap-around, multiple, saturation.
+ring = b'+CMT: "12345",,"x"\r\nreboot\r\n'
+pic = run_pic(sym['patch19_f003_scan'], b'',
+              {0x110: ring, 0x2D5: 0x10, 0x2D6: len(ring),
+               0xFE9: 0x34, 0xFEA: 0x12},
+              w=0x5A)
+assert pic.ram[DG_WF03] == 1
+assert pic.w == 0x5A and pic.ram[0xFE0] == 2
+assert pic.fsr(0) == 0x1234, 'FSR0 not preserved by F003 scan'
+assert pic.ram[0x0E00] == 0x80 and pic.fsr(1) == 0x0E01, \
+    'shouldered F003 frame push missing'
+assert pic.ram[0x2D5] == 0x10 and pic.ram[0x2D6] == len(ring), \
+    'scan must not move ring pointer/count (stock body clears)'
+print('11g. F003 scan ring residue +CMT: DG_WF03=1, W/BSR/FSR0 '
+      'preserved, frame push shouldered, ring state untouched')
+wrap_tail = b'MT: x\r\nreboot\r\n'
+pic = run_pic(sym['patch19_f003_scan'], b'',
+              {0x1FE: b'+C', 0x100: wrap_tail,
+               0x2D5: 0xFE, 0x2D6: 2 + len(wrap_tail)},
+              w=0x5A)
+assert pic.ram[DG_WF03] == 1 and pic.w == 0x5A
+print('11g. F003 scan wrap-around ring (ptr 0xFE): DG_WF03=1')
+multi = b'+CMT: a\r\n+CMT: b\r\n+CM'
+pic = run_pic(sym['patch19_f003_scan'], b'',
+              {0x100: multi, 0x2D5: 0, 0x2D6: len(multi)})
+assert pic.ram[DG_WF03] == 2, 'scan must count each occurrence'
+print('11g. F003 scan two +CMT: plus partial tail: DG_WF03=2')
+pic = run_pic(sym['patch19_f003_scan'], b'',
+              {0x100: b'+CMT: x', DG_WF03: 0x0F,
+               0x2D5: 0, 0x2D6: 7})
+assert pic.ram[DG_WF03] == 0x0F, 'DG_WF03 must saturate at F'
+pic = run_pic(sym['patch19_f003_scan'], b'',
+              {0x2D5: 0x40, 0x2D6: 0}, w=0x5A)
+assert pic.ram[DG_WF03] == 0 and pic.w == 0x5A
+print('11g. F003 scan saturation at F; empty ring counts 0')
+# Through the stock F003 body from its entry 0x0262 (scan
+# hook + clear + HW drain; 0x535C stubbed, RCIF modelled).
+pic = run_pic(0x0262, b'',
+              {0x110: ring, 0x2D4: 0x30, 0x2D5: 0x10,
+               0x2D6: len(ring), 0xF9E: 0x20,
+               0xFE9: 0x34, 0xFEA: 0x12},
+              w=0x5A, unstub=(0x0262,))
+assert pic.ram[DG_WF03] == 1
+assert pic.ram[0x2D4] == 0 and pic.ram[0x2D5] == 0 \
+    and pic.ram[0x2D6] == 0, 'stock F003 must clear ring state'
+assert pic.fsr(2) == 0x0E80 and pic.fsr(1) == 0x0E00, \
+    'stock F003 frame not restored'
+assert pic.hw_drain_calls >= 1, 'HW drain not reached'
+print('11g. stock F003 from 0x0262: scan counted DG_WF03=1, '
+      'ring cleared, HW drained, frame restored')
+
+# Stock 045 from 0x2C66 via patch6_045_pre (F060 send
+# stubbed; prefix read + header collect are real bytes with
+# patch19_rd_045 hooks). A +CMT in the prefix window is
+# consumed by the LF wait and counted; the body line is
+# then collected as listing garbage until the 'O' of the
+# trailing OK makes 045 report an empty listing (result 1),
+# exactly the stock loss shape.
+pic = run_pic(0x2C66,
+              b'+CMT: "12345",,"x"\r\nreboot\r\n\r\nOK\r\n',
+              unstub=(0x2C66,))
+assert pic.ram[DG_W045] == 1 and pic.ram[Q_VALID] == 0
+assert pic.w == 1, f'045 empty-listing result {pic.w} != 1'
+print('11g. stock 045 +CMT in prefix window: DG_W045=1, '
+      'nothing queued, stock empty-listing result 1')
+pic = run_pic(0x2C66, b'\r\nOK\r\n', unstub=(0x2C66,))
+assert pic.w == 1 and pic.ram[DG_W045] == 0
+print('11g. stock 045 empty listing: result 1, DG_W045=0')
+
+# Boot init clears window state/counters (bank4 256-byte
+# clear; v1 PBOOT send stubbed, not under test here).
+pic = run_pic(sym['patch6_boot_init'], b'',
+              {WIN_G_ST: 0xFF, DG_WGET: 0xFF, WIN_P_ST: 0xFF,
+               DG_WPRM: 0xFF, WIN_L_ST: 0xFF, DG_W045: 0xFF,
+               WIN_SCAN_ST: 0xFF, DG_WF03: 0xFF, DG_WOK: 0xFF,
+               DG_WH11: 0xFF, Q_VALID: 1},
+              extra_stubs={0x60C4: stub_noop})
+for addr in (WIN_G_ST, DG_WGET, WIN_P_ST, DG_WPRM, WIN_L_ST,
+             DG_W045, WIN_SCAN_ST, DG_WF03, DG_WOK, DG_WH11,
+             Q_VALID):
+    assert pic.ram[addr] == 0, f'boot init did not clear {addr:#x}'
+assert pic.ram[0x405] == 0xFF and pic.ram[0x42E] == 0x0F
+assert pic.ram[0x42B] == 0xA5 and pic.ram[0xFE0] == 2
+print('11g. boot init: window state/counters cleared, '
+      'DG c=F / l=F / poll magic set, BSR preserved')
+assert pic.ram[0x429] == 0x79 and pic.ram[0x42A] == 0x02, \
+    'boot init poll countdown != 633 ticks'
+print('11g. boot init: poll countdown loaded 633 ticks (~15 s)')
+
+# Consumer tail (patch8_ctail) reload site: normal clear path
+# and refire path both reload 633 ticks.
+pic = run_pic(sym['patch8_ctail'], b'',
+              {0x2FD: 0, Q_VALID: 0, 0x2BA: 1,
+               0x429: 0, 0x42A: 0, 0x42B: 0})
+assert pic.ram[0x2BA] == 0, 'ctail clear path must clear 0x2BA'
+assert pic.ram[0x429] | (pic.ram[0x42A] << 8) == 633, \
+    'ctail poll reload != 633 ticks'
+assert pic.ram[0x42B] == 0xA5
+print('11g. consumer tail clear path: 0x2BA cleared, poll '
+      'countdown reloaded 633 ticks (~15 s), magic set')
+pic = run_pic(sym['patch8_ctail'], b'',
+              {0x2FD: 0x80, Q_VALID: 0, 0x2BA: 1,
+               0x429: 0, 0x42A: 0, 0x42B: 0})
+assert pic.ram[0x2BA] == 1, 'ctail refire path must keep 0x2BA'
+assert pic.ram[0x2D7] | (pic.ram[0x2D8] << 8) == 1055, \
+    'ctail refire display timer != 1055'
+assert pic.ram[0x429] | (pic.ram[0x42A] << 8) == 633, \
+    'ctail refire poll reload != 633 ticks'
+print('11g. consumer tail refire path: 0x2BA kept, display '
+      'timer 1055, poll countdown reloaded 633 ticks')
+
+
+raw = open(V19, 'rb').read()
+print(f'12. MD5    {hashlib.md5(raw).hexdigest()}')
+print(f'   SHA256 {hashlib.sha256(raw).hexdigest()}')
+prog = bytes(v19.get(a, 0xFF) for a in range(0, PROG_END))
+s = sum(prog)
+print(f'   program area 0x000000-0x005931 byte sum: {s} '
+      f'(0x{s:X}), 16-bit: 0x{s & 0xFFFF:04X}')
+full = sum(v19[a] for a in v19 if a < 0x20000)
+print(f'   all defined bytes <0x20000 sum: {full} '
+      f'(0x{full:X}), 16-bit: 0x{full & 0xFFFF:04X}')
+print('ALL CHECKS PASSED')
